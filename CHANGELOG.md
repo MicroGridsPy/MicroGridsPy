@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-25
+## [0.5.0] - 2026-12-26
 
 **Upgrading from 0.4.0?** Exported NPC and LCOE change for every multi-year project, and battery
 ageing has new inputs: see
