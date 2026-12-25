@@ -6,16 +6,66 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+**Upgrading from 0.4.0?** Exported NPC and LCOE change for every multi-year project, and battery
+ageing has new inputs: see
+[Upgrading from 0.4.0](docs/user-guide/input-data.md#upgrading-from-040).
+
+### Changed (battery degradation)
+- **New semi-empirical ageing model for Li-ion batteries, in the multi-year formulation. It changes
+  the results of every project with battery ageing on.** Calendar and cycle fade are losses of an
+  annual capacity state, and cost follows from the extra capacity they require.
+  - *Calendar fade* follows the `t^0.48` storage law at each cohort's age, chained across years by
+    the equivalent-time method (`battery_calendar_fade_fraction_by_age`), at the
+    Arrhenius-effective temperature of each year (`effective_calendar_temperature_c`).
+  - *Cycle fade* is booked on charge and discharge, `F_cyc = sum_t 0.5 c(T_t) (P_ch_dc +
+    P_dis_dc)`, so each half of a cycle is read at the temperature of its own hours. The magnitude
+    is pinned to the datasheet cycle life.
+  - *End-of-life floor*: the end-of-year state may not fall below `end_of_life_soh` in any service
+    year, `E_y - F_cyc,y - F_cal,y >= end_of_life_soh * E_nom`.
+  - *Service life*: when `calendar_lifetime_years` is `null` the replacement interval is derived
+    from the same model, rounded to the nearest whole year with halves up.
+  - An input whose calendar fade alone consumes the budget is refused, with the longest admissible
+    life; above 70 % of the budget the loader warns.
+- **BREAKING: the switch `battery_model.degradation_model.cycle_fade_enabled` is now
+  `coefficients_enabled`**, and `n_soc_bands` is gone: cycle fade follows total throughput instead
+  of state-of-charge bands. A multi-year project that still sets `cycle_fade_enabled: true` is
+  refused with a message naming the new keys.
+- **BREAKING: `battery_model.degradation_model.cycle_test_duration_years` is required** in
+  semi-empirical mode (templates write 2.0): the duration of the datasheet cycle test, in
+  `(0, 20]` years. The calendar fade the cells accumulate during that test is removed from the
+  budget before the cycle fade is calibrated, so it is not counted twice.
+- **BREAKING: semi-empirical ageing is multi-year only.** A typical-year project that enables it is
+  refused; linear capacity fade remains available there.
+- **BREAKING: Li-ion only** (`LFP`, `NMC`). The lead-acid coefficient set was removed.
+- **BREAKING: a hand-set `calendar_lifetime_years` of the battery must be a whole number of years,
+  at least 1**, in every multi-year mode. Other values were amortised over one period and replaced
+  after another.
+- `initial_soh` is no longer read: a battery always starts at 1.0.
+- `enclosure_temperature_rise_c` is documented as the total difference between the air around the
+  battery and the outdoor air, the battery's own heat included.
+
 ### Fixed
 - **Multi-year exported NPC now matches the objective.** `cashflows_discounted.csv` (and
   the *Net Present Cost (Expected)* and *LCOE* in `reporting_summary.csv` built from it when
   no objective value is passed, which is the `mgp.solve` path) carried only the inverter
   fixed O&M. The PV, battery and generator fixed O&M that the optimisation charges were
   missing, so the reported NPC and LCOE were too low (by about 13 % on a 20-year off-grid
-  case). The optimisation itself was not affected. Fixed O&M is now also reported on the
-  gross asset value, as the objective charges it: a capital grant lowers the PV investment,
-  not its upkeep (`scenario_costs_yearly.csv` previously applied the grant to the PV fixed
-  O&M as well). **Results exported by earlier versions understate NPC and LCOE.**
+  case). The optimisation itself was not affected. On-grid projects with a carbon price and a
+  grid emission factor now also carry the grid-import emission cost, which was missing.
+  Fixed O&M is now also reported on the gross asset value, as the objective charges it: a
+  capital grant lowers the PV investment, not its upkeep (`scenario_costs_yearly.csv`
+  previously applied the grant to the PV fixed O&M as well). **Results exported by earlier
+  versions understate NPC and LCOE.**
+- Results saved by an older release can be exported again and reloaded.
+
+### Added
+- `battery_soh_by_year.csv`, the start- and end-of-year state of health of each cohort, and the
+  summary row *Battery SoH end of cohort (min)*. The dispatch column `battery_soh` is the
+  start-of-year state.
+- Each run records how the ageing model was calibrated (`lambda_cyc`, `c_at_tref`,
+  `test_time_calendar_fade`); the Results page shows it under *Battery degradation traceability*.
 
 ## [0.4.0] - 2026-09-25
 
