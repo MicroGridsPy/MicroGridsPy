@@ -94,6 +94,19 @@ references:
     authors:
       - family-names: Onori
         given-names: Alessandro
+  - type: dataset
+    title: "Battery ageing in the Kalobeyei mini-grid: inputs, results and code"
+    doi: 10.5281/zenodo.25642711
+    notes: "Case study of the battery ageing model of release 0.5.0, with the scripts of the offline cell model."
+    authors:
+      - family-names: Onori
+        given-names: Alessandro
+      - family-names: Andrade
+        given-names: Sofia
+      - family-names: Stevanato
+        given-names: "Nicolo"
+      - family-names: Mereu
+        given-names: Riccardo
   - type: software
     title: "MicroGridsPy-Pyomo: archived Pyomo implementation of the MicroGridsPy mini-grid planning model"
     doi: 10.5281/zenodo.22900498

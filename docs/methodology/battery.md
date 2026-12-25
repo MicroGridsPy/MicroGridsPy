@@ -504,7 +504,7 @@ traceability*.
 Cycle-fade shape $\Psi(D,T)$ is distilled from an offline electro-thermal + semi-empirical ageing
 model, which computes the depth curve directly; the distilled coefficient file ships with the
 package and carries its own provenance block. The scripts of that model are archived separately,
-with the Kalobeyei battery-degradation study. <!-- Add the archive DOI once it is reserved. -->
+with the Kalobeyei battery-degradation study: [10.5281/zenodo.25642711](https://doi.org/10.5281/zenodo.25642711).
 
 The calendar-fade shape follows M. U. Ali et al., *Assessment of the calendar aging of lithium-ion
 batteries for a long-term space mission*, **Frontiers in Energy Research** 11:1108269 (2023),
