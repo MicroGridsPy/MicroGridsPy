@@ -1,10 +1,9 @@
 {
   "meta": {
-    "generated_utc": "2026-09-10T13:26:20+00:00",
+    "generated_utc": "2026-11-17T15:12:10+00:00",
     "units": {
-      "alpha": "frac_nameplate_per_hour",
-      "beta_ck": "frac_nameplate_per_unit_throughput",
-      "cubic_arg": "y = T[degC]/10, high->low"
+      "ck_bands.poly": "marginal per-cycle fade dPsi/dD, fraction of nameplate per unit depth per cycle, before the datasheet calibration lambda_cyc",
+      "cubic_arg": "y = T[degC]/10, coefficients high->low; T is the air temperature around the cells"
     },
     "protocol": {
       "temp_grid_C": [
@@ -32,8 +31,8 @@
       ],
       "distillation_crate": 0.4,
       "horizon_years": 20,
-      "calibration_crate": "per-cell datasheet test_crate",
-      "thermal": "cycle law at T_env+self-heating(crate)+dt_pack; calendar at T_env; eq 2.12' with dt=3600 s; Nu=0.59 Ra^0.25 with h(dT) iteration"
+      "thermal": "LFP: cycle law evaluated at the enclosure air temperature around the cells, without self-heating or pack offset (paper Appendix B, issue 14): the Olmos law and the 25/45 degC datasheet ratings are climate-chamber temperatures. NMC: bands unchanged from the earlier distillation, which folded self-heating at the distillation C-rate and a 3 K pack offset into the cycle-law temperature (open defects 6 and 10; NMC warns at run time).",
+      "distillation_crate_note": "provenance only. The Olmos C-rate term exp[C (b5 + b6)] is multiplicative and separable from temperature, so it cancels in the calibration lambda_cyc: the calibrated c(T) does not depend on the distillation C-rate (checked to 7e-16 relative at 0.1, 0.4 and 1.0 C). Convention A: the datasheet cycle life is taken to hold at the operating C-rate; the model has no C-rate input."
     },
     "cells": {
       "LFP": {
@@ -61,8 +60,7 @@
         "EOL_SOH": 0.8,
         "test_DOD": 1.0,
         "test_T_C": 25.0,
-        "test_crate": 1.0,
-        "dt_pack": 3.0,
+        "test_crate": null,
         "C_b_study": 2.5,
         "N_ref": 6000.0,
         "calibration": {
@@ -70,7 +68,8 @@
           "X_c": 1.7005114095144076,
           "X_T_ref": 1.0,
           "raw_pct": 0.005668371365048024
-        }
+        },
+        "test_crate_note": "not stated on the datasheet; irrelevant under convention A (the C-rate cancels in calibration)"
       },
       "NMC": {
         "name": "NMC 50Ah pouch",
@@ -97,8 +96,7 @@
         "EOL_SOH": 0.8,
         "test_DOD": 1.0,
         "test_T_C": 25.0,
-        "test_crate": 1.0,
-        "dt_pack": 3.0,
+        "test_crate": null,
         "C_b_study": 2.5,
         "N_ref": 2500.0,
         "calibration": {
@@ -106,106 +104,23 @@
           "X_c": 0.46750969807608084,
           "X_T_ref": 1.0,
           "raw_pct": 0.0037400775846086463
-        }
+        },
+        "test_crate_note": "not stated on the datasheet; irrelevant under convention A (the C-rate cancels in calibration)",
+        "dt_pack": 3.0
       }
     },
-    "protocol_sha1": "140889b01bc1"
-  },
-  "alpha_poly": {
-    "LFP": {
-      "20": [
-        5.443285170328373e-11,
-        2.199259848757097e-10,
-        1.6959059130470221e-09,
-        3.2561836010059717e-09
-      ],
-      "40": [
-        7.083603663289412e-11,
-        2.862000544469213e-10,
-        2.2069623329195123e-09,
-        4.237425261156644e-09
-      ]
+    "protocol_sha1": "140889b01bc1",
+    "lfp_ck_bands": {
+      "generated_utc": "2026-10-26T13:16:24+00:00",
+      "generator": "scripts/distill_cycle_bands.py (battery_physics.py)",
+      "cycle_law_temperature": "air around the cells: no self-heating, no pack offset (Appendix B issue 14)",
+      "cycle_law_units": "fraction depth profile (issue 12: cancels at the reference depth)",
+      "distillation_crate": 0.4,
+      "max_cubic_residual": 0.007940869874255574,
+      "nmc": "unchanged, as shipped",
+      "distillation_crate_note": "provenance only; see protocol.distillation_crate_note"
     },
-    "NMC": {
-      "20": [
-        1.6769034340925093e-11,
-        1.8347218326294116e-10,
-        1.3654219342326453e-09,
-        3.704275853511949e-09
-      ],
-      "40": [
-        1.8545997389952767e-11,
-        2.029141668354477e-10,
-        1.5101115015706536e-09,
-        4.0968065849349605e-09
-      ]
-    }
-  },
-  "beta_poly": {
-    "LFP": {
-      "0.5": [
-        5.148434553080266e-07,
-        -2.0332487262714357e-06,
-        6.947780261023487e-06,
-        4.200334262759702e-06
-      ],
-      "0.6": [
-        5.155622477041222e-07,
-        -2.036088351047572e-06,
-        6.957478960254306e-06,
-        4.206191230678782e-06
-      ],
-      "0.7": [
-        5.161239991656256e-07,
-        -2.0383079269796734e-06,
-        6.96505818829976e-06,
-        4.2107658414863516e-06
-      ],
-      "0.8": [
-        5.165289628059012e-07,
-        -2.039908489465789e-06,
-        6.9705213085706455e-06,
-        4.214059879974193e-06
-      ],
-      "0.9": [
-        5.167774049818485e-07,
-        -2.040891139298456e-06,
-        6.973871844051488e-06,
-        4.216075136466276e-06
-      ]
-    },
-    "NMC": {
-      "0.5": [
-        9.621623564652679e-06,
-        -4.766041726800812e-05,
-        9.731533759205387e-05,
-        -4.7947673277988794e-05
-      ],
-      "0.6": [
-        9.635402262009117e-06,
-        -4.772867400788472e-05,
-        9.745471033754194e-05,
-        -4.8016342539378016e-05
-      ],
-      "0.7": [
-        9.65042015944956e-06,
-        -4.7803069785617195e-05,
-        9.760661851921516e-05,
-        -4.809118801918611e-05
-      ],
-      "0.8": [
-        9.666686269502833e-06,
-        -4.788364942371159e-05,
-        9.777115377402453e-05,
-        -4.81722548562052e-05
-      ],
-      "0.9": [
-        9.684209989149125e-06,
-        -4.797045971512132e-05,
-        9.794841180511468e-05,
-        -4.8259590188561935e-05
-      ]
-    }
+    "removed": "alpha_poly and beta_poly (pre-audit Andrade calendar/cycle cubics, no readers) removed in surrogate v4"
   },
   "ck_bands": {
     "LFP": {
@@ -224,64 +139,64 @@
       ],
       "poly": [
         [
-          1.0207802557091706e-06,
-          -4.031311625285349e-06,
-          1.3775382098714637e-05,
-          8.328091280247806e-06
+          5.850287349322688e-07,
+          -1.9648503494420447e-06,
+          8.503559616927855e-06,
+          7.680165048767999e-06
         ],
         [
-          1.026188840851199e-06,
-          -4.052684669565026e-06,
-          1.3848351377571172e-05,
-          8.372114044115533e-06
+          5.881207224089528e-07,
+          -1.9752349550370687e-06,
+          8.548502537288525e-06,
+          7.72075617315512e-06
         ],
         [
-          1.0306335263512847e-06,
-          -4.070235883111914e-06,
-          1.3908335038624936e-05,
-          8.408391441088917e-06
+          5.906691983599678e-07,
+          -1.9837941480543104e-06,
+          8.585545362517097e-06,
+          7.754212163874559e-06
         ],
         [
-          1.0341363978553673e-06,
-          -4.0840723055283734e-06,
-          1.3955602143587637e-05,
-          8.436948483079578e-06
+          5.926751584651087e-07,
+          -1.9905312725375442e-06,
+          8.614702565103358e-06,
+          7.780546092054616e-06
         ],
         [
-          1.0366955323132146e-06,
-          -4.094182779223423e-06,
-          1.3990131951735701e-05,
-          8.457797379065891e-06
+          5.941395972611245e-07,
+          -1.9954496686920053e-06,
+          8.635988600923056e-06,
+          7.799771013815502e-06
         ],
         [
-          1.0377915377519668e-06,
-          -4.098530851990253e-06,
-          1.4004893715382995e-05,
-          8.466585116228896e-06
+          5.947561592358325e-07,
+          -1.997520425116618e-06,
+          8.644950505179002e-06,
+          7.807865142267418e-06
         ],
         [
-          1.0377915377519668e-06,
-          -4.098530851990253e-06,
-          1.4004893715382995e-05,
-          8.466585116228896e-06
+          5.947561592358325e-07,
+          -1.997520425116618e-06,
+          8.644950505179002e-06,
+          7.807865142267418e-06
         ],
         [
-          1.0377915377519668e-06,
-          -4.098530851990253e-06,
-          1.4004893715382995e-05,
-          8.466585116228896e-06
+          5.947561592358325e-07,
+          -1.997520425116618e-06,
+          8.644950505179002e-06,
+          7.807865142267418e-06
         ],
         [
-          1.0377915377519668e-06,
-          -4.098530851990253e-06,
-          1.4004893715382995e-05,
-          8.466585116228896e-06
+          5.947561592358325e-07,
+          -1.997520425116618e-06,
+          8.644950505179002e-06,
+          7.807865142267418e-06
         ],
         [
-          1.0377915377519668e-06,
-          -4.098530851990253e-06,
-          1.4004893715382995e-05,
-          8.466585116228896e-06
+          5.947561592358325e-07,
+          -1.997520425116618e-06,
+          8.644950505179002e-06,
+          7.807865142267418e-06
         ]
       ]
     },

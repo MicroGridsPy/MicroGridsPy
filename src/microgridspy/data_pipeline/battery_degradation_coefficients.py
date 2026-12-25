@@ -15,12 +15,15 @@ fine 10 % depth slices, each a cubic in ``y = T[degC] / 10``.
 
 ``Psi`` is all but linear in ``D`` -- 1.7 % from the shallowest to the deepest slice for LFP,
 flat past ``D = 0.5`` -- so resolving depth does not repay a per-band LP state. Temperature,
-which moves ``c`` by 4.3x over 10-45 degC, is where the signal is.
+which moves ``c`` by 4.0x over 10-45 degC, is where the signal is.
 
 **Calendar fade.** The empirical storage-ageing fit of Ali et al. (2023), Front. Energy Res.
 11:1108269, Table 3: Arrhenius in temperature, exponential in mean SoC, ``t**0.48`` in time.
-It is linearised to one rate per year over the battery's service life so the LP stays linear.
-This REPLACES the per-hour cubic inherited from the pre-audit implementation, which gave
+The LP carries it as an exogenous annual fade per cohort and year, indexed by the cohort's age
+(``calendar_fade_by_age``), so the sub-linear trajectory is followed year by year; years at
+different temperatures are chained by the equivalent-time method. Each year is read at its
+Arrhenius-effective temperature (``arrhenius_effective_temperature_c``) rather than the
+arithmetic mean, because the rate is convex in temperature. This REPLACES the per-hour cubic inherited from the pre-audit implementation, which gave
 0.052 %/yr at 25 degC -- a 386-year calendar life, one to two orders of magnitude below every
 measured LFP storage dataset. See ``CALENDAR_FADE_SOURCES`` for the calibration evidence.
 
@@ -46,9 +49,14 @@ Known residual errors, carried knowingly
   giving NMC an implied activation energy of 70 kJ/mol against a published ~50. NMC therefore
   warns and should be read as the pessimistic end of the band.
 * A datasheet cycle life is measured on cells that also age by calendar while the test runs, so
-  pinning the cycle channel to consume the whole budget attributes that calendar ageing to
-  cycling and counts it twice. ``cycle_test_duration_years`` opts out of the double count; it
-  defaults to ``None`` because the test duration is not on datasheets.
+  pinning the cycle channel to consume the whole budget would attribute that calendar ageing to
+  cycling and count it twice. ``cycle_test_duration_years`` is
+  therefore a required input; datasheets do not state it, so it is an assumption (2.0 years in
+  the templates) and belongs in the sensitivity analysis.
+* C-rate: the datasheet cycle life is taken to hold at the operating C-rate. The
+  C-rate term of the Olmos law, ``exp[C (b5 + b6)]``, is multiplicative and separable from
+  temperature, so it cancels in the calibration ``lambda_cyc``: ``c(T)`` does not depend on the
+  C-rate the bands were distilled at, and the model has no C-rate input.
 """
 
 from __future__ import annotations
@@ -65,10 +73,6 @@ from microgridspy.errors import InputValidationError
 LFP = "LFP"
 NMC = "NMC"
 VALID_CHEMISTRIES = (LFP, NMC)
-
-# Retained only so the pre-audit call sites still import; carries no coefficients and matches
-# no chemistry. Removed together with the legacy block at the bottom of this module.
-LEAD_ACID = "lead_acid"
 
 _LEAD_ACID_ALIASES = frozenset({"lead_acid", "leadacid", "pba", "lead", "pb_acid"})
 
@@ -228,32 +232,157 @@ def calendar_fade_fraction(
     )
 
 
-def calendar_rate_per_year(
+def calendar_time_exponent(chemistry: str) -> float:
+    """Exponent ``c1`` of the calendar law ``Q_cal ~ t**c1`` (0.48 for LFP)."""
+    return float(_CALENDAR_FIT[normalize_chemistry(chemistry)][4])
+
+
+def arrhenius_effective_temperature_c(
+    chemistry: str,
+    temperature_degc: np.ndarray,
+    weights: np.ndarray | None = None,
+) -> float:
+    """Temperature [degC] at which a constant series gives the same calendar rate.
+
+    ``T_eff = a4 / ln( mean_t exp(a4 / T_t) )`` with ``T`` in kelvin and ``a4 = b2 = -Ea/R``
+    the Arrhenius coefficient of the Ali et al. fit (negative). The rate is convex in ``T``,
+    so ``T_eff`` exceeds the arithmetic mean of a varying series (Jensen) and equals ``T``
+    for a constant one. ``weights`` (broadcastable, non-negative) weight the mean, for example
+    scenario probabilities broadcast over the hours.
+    """
+    b2 = float(_CALENDAR_FIT[normalize_chemistry(chemistry)][3])
+    kelvin = np.asarray(temperature_degc, dtype=float) + 273.15
+    if kelvin.size == 0 or not np.isfinite(kelvin).all() or np.any(kelvin <= 0.0):
+        raise InputValidationError(
+            "battery calendar temperature series must be non-empty, finite and above absolute zero."
+        )
+    w = None if weights is None else np.broadcast_to(np.asarray(weights, dtype=float), kelvin.shape)
+    # log-mean-exp, shifted for numerical safety
+    x = b2 / kelvin
+    x_max = float(x.max())
+    log_mean = x_max + float(np.log(np.average(np.exp(x - x_max), weights=w)))
+    return b2 / log_mean - 273.15
+
+
+def calendar_fade_by_age(
     chemistry: str,
     mean_soc: float,
-    mean_temperature_degc: np.ndarray,
+    temperature_degc: np.ndarray,
+    age_years: np.ndarray,
     *,
-    reference_years: float,
     scale: float = 1.0,
 ) -> np.ndarray:
-    """Linear-equivalent calendar fade [fraction of nameplate per year].
+    """Annual calendar fade [fraction of nameplate per year] of each cohort at its age.
 
-    The empirical law is sub-linear in time (t^0.48), while the LP carries one rate per year.
-    The rate returned is ``Q_cal(reference_years) / reference_years``, so the CUMULATIVE loss is
-    correct at the reference horizon -- which is what the end-of-life floor and the capacity
-    state depend on -- at the cost of straightening the trajectory within a cohort's life.
-    Set ``reference_years`` to the battery's service life.
+    ``temperature_degc`` has shape ``(year,)``: the Arrhenius-effective temperature of each
+    project year. ``age_years`` has shape ``(..., year)``: whole years since the cohort was
+    commissioned (0 in a commissioning or replacement year), NaN or negative where no cohort
+    is in service. The result has the shape of ``age_years``, with 0 where inactive.
+
+    With ``Q(T, t) = scale * Q_cal(T, SoC, t)`` the increment of year ``y`` is
+    ``Q(T_y, t_eq + 1) - Q(T_y, t_eq)``, where the equivalent time ``t_eq`` solves
+    ``Q(T_y, t_eq) = `` the cohort's cumulative calendar fade at the start of year ``y``.
+    At constant temperature ``t_eq`` is the age, the increments telescope to ``Q(T, L)`` over
+    a life of ``L`` years, and they decrease with age as ``t**c1`` does.
     """
     if float(scale) < 0.0:
         raise InputValidationError("battery calendar_fade_scale must be >= 0.")
-    total = calendar_fade_fraction(chemistry, mean_soc, mean_temperature_degc, reference_years)
-    return np.clip(float(scale) * total / float(reference_years), 0.0, None)
+    temps = np.asarray(temperature_degc, dtype=float).reshape(-1)
+    age = np.asarray(age_years, dtype=float)
+    if age.shape[-1] != temps.size:
+        raise InputValidationError(
+            "calendar_fade_by_age: the last axis of age_years must match the temperature series "
+            f"({age.shape[-1]} vs {temps.size} years)."
+        )
+    c1 = calendar_time_exponent(chemistry)
+    # Q(T_y, t) = k_y * t**c1: the one-year fade at T_y is the prefactor.
+    k = float(scale) * calendar_fade_fraction(chemistry, mean_soc, temps, 1.0)
+    rows = age.reshape(-1, temps.size)
+    out = np.zeros_like(rows)
+    for r in range(rows.shape[0]):
+        cumulative = 0.0
+        previous_active = False
+        for j in range(temps.size):
+            a = rows[r, j]
+            if not np.isfinite(a) or a < 0.0:
+                previous_active = False
+                continue
+            if a == 0.0 or not previous_active:
+                # a fresh cohort, or one already in service when the horizon starts
+                cumulative = float(k[j]) * float(a) ** c1
+            if k[j] > 0.0:
+                t_eq = (cumulative / float(k[j])) ** (1.0 / c1)
+                increment = float(k[j]) * ((t_eq + 1.0) ** c1 - t_eq**c1)
+            else:
+                increment = 0.0
+            out[r, j] = increment
+            cumulative += increment
+            previous_active = True
+    return out.reshape(age.shape)
+
+
+def calendar_within_year_shares(
+    chemistry: str,
+    fade_by_age: np.ndarray,
+    age_years: np.ndarray,
+    n_periods: int,
+) -> np.ndarray:
+    """Share of each year's calendar fade falling in each period, following the law in-year.
+
+    The LP carries one calendar increment per cohort and year (``calendar_fade_by_age``); an
+    hourly reconstruction that spreads it evenly would lag the ``t**c1`` law, which is
+    front-loaded inside a cohort's first year (at 0.3 y it has reached 0.3**0.48 = 56 % of the
+    first-year fade). For reporting and replay only, the increment is distributed along the
+    law instead: with ``t_eq`` the cohort's equivalent time at the start of the year, period
+    ``h`` of ``n`` gets ``[(t_eq + (h+1)/n)**c1 - (t_eq + h/n)**c1] / [(t_eq + 1)**c1 - t_eq**c1]``.
+
+    ``t_eq`` is recovered from the increments themselves: with ``C`` the cohort's fade before
+    the year and ``r`` the year's increment, ``r / C = ((t_eq + 1) / t_eq)**c1 - 1``. The year
+    temperature cancels, so no temperature input is needed. Arguments have shape
+    ``(..., year)`` (age as in ``calendar_fade_by_age``); the result has shape
+    ``(..., year, period)``, each active cohort-year summing to 1 and inactive ones to 0.
+    """
+    c1 = calendar_time_exponent(chemistry)
+    fade = np.asarray(fade_by_age, dtype=float)
+    age = np.asarray(age_years, dtype=float)
+    if fade.shape != age.shape:
+        raise InputValidationError("calendar_within_year_shares: fade and age shapes differ.")
+    n = int(n_periods)
+    u = np.arange(n + 1, dtype=float) / n
+    rows_f = fade.reshape(-1, fade.shape[-1])
+    rows_a = age.reshape(-1, age.shape[-1])
+    out = np.zeros(rows_f.shape + (n,))
+    uniform = np.full(n, 1.0 / n)
+    for r in range(rows_f.shape[0]):
+        cumulative = 0.0
+        previous_active = False
+        for j in range(rows_f.shape[1]):
+            a, inc = rows_a[r, j], rows_f[r, j]
+            if not np.isfinite(a) or a < 0.0:
+                previous_active = False
+                continue
+            if a == 0.0:
+                t_eq = 0.0
+            elif not previous_active:
+                t_eq = float(a)  # already in service when the horizon starts
+            elif inc > 0.0 and cumulative > 0.0:
+                t_eq = 1.0 / ((1.0 + inc / cumulative) ** (1.0 / c1) - 1.0)
+            else:
+                t_eq = None
+            if inc > 0.0 and t_eq is not None:
+                path = (t_eq + u) ** c1
+                out[r, j] = np.diff(path) / (path[-1] - path[0])
+            else:
+                out[r, j] = uniform
+            cumulative = (cumulative if a > 0.0 and previous_active else 0.0) + inc
+            previous_active = True
+    return out.reshape(fade.shape + (n,))
 
 
 def implied_calendar_life(
     chemistry: str,
     mean_soc: float,
-    mean_temperature_degc: float,
+    temperature_degc: float,
     *,
     cycle_fade_per_year: float,
     usable_soh_budget: float,
@@ -272,6 +401,10 @@ def implied_calendar_life(
     It is what makes ``calendar_lifetime_years`` consistent with ``end_of_life_soh`` instead of
     an independent guess. ``cycle_fade_per_year`` has to be assumed, because the real value is a
     dispatch decision -- see the caller for how it is estimated from the load profile.
+
+    ``temperature_degc`` is the Arrhenius-effective temperature of the series
+    (``arrhenius_effective_temperature_c``), the same one the LP's calendar channel uses, so the
+    derived life and the LP stay consistent.
     """
     budget = float(usable_soh_budget)
     if not (0.0 < budget <= 1.0):
@@ -279,7 +412,7 @@ def implied_calendar_life(
             "battery initial_soh - end_of_life_soh must be within (0, 1] to derive a service life."
         )
     cyc = max(0.0, float(cycle_fade_per_year))
-    temp = np.array([float(mean_temperature_degc)], dtype=float)
+    temp = np.array([float(temperature_degc)], dtype=float)
 
     def _fade(years: float) -> float:
         cal = float(scale) * float(calendar_fade_fraction(chemistry, mean_soc, temp, years)[0])
@@ -295,8 +428,8 @@ def implied_calendar_life(
         raise InputValidationError(
             f"Battery degradation consumes the entire usable SoH budget within one year: "
             f"{100.0 * first_year_fade:.1f} % against a budget of {100.0 * budget:.1f} % "
-            f"(initial_soh - end_of_life_soh), at a mean cell temperature of "
-            f"{float(mean_temperature_degc):.1f} degC with calendar_fade_scale={float(scale):.2f}. "
+            f"(initial_soh - end_of_life_soh), at an effective cell temperature of "
+            f"{float(temperature_degc):.1f} degC with calendar_fade_scale={float(scale):.2f}. "
             "No replacement interval can represent that. Check "
             "battery.technical.enclosure_temperature_rise_c and calendar_fade_scale, and whether "
             "this site needs active cooling to be viable at all."
@@ -304,8 +437,8 @@ def implied_calendar_life(
     lo, hi = float(min_years), float(max_years)
     if _fade(lo) >= budget:
         raise InputValidationError(
-            f"Battery implied service life is under {lo:.0f} years at a mean cell temperature of "
-            f"{float(mean_temperature_degc):.1f} degC (fade over {lo:.0f} y would be "
+            f"Battery implied service life is under {lo:.0f} years at an effective cell temperature of "
+            f"{float(temperature_degc):.1f} degC (fade over {lo:.0f} y would be "
             f"{100.0 * _fade(lo):.1f} % against a budget of {100.0 * budget:.1f} %). The annual "
             "replacement model cannot represent a life that short: a one-year interval resets SoH "
             "every year and disables the degradation state entirely. Reduce "
@@ -373,8 +506,8 @@ def _check_temperature_domain(chemistry: str, temperature_degc: np.ndarray) -> N
     if normalize_chemistry(chemistry) == NMC:
         raise InputValidationError(
             f"Battery cycle-fade coefficients are not usable for NMC here: {detail}. The NMC "
-            "cubic surrogate turns negative below the window (known defect: Defect 6 of the "
-            "degradation audit) and the non-negativity clip would silently assign zero cycle "
+            "cubic surrogate turns negative below the window and the non-negativity clip would "
+            "silently assign zero cycle "
             "fade. Lower battery.technical.enclosure_temperature_rise_c, use chemistry LFP, or "
             "restrict the project to sites inside the fitted window."
         )
@@ -399,8 +532,48 @@ def _psi_raw(chemistry: str, dod: float, temperature_degc: np.ndarray) -> np.nda
         np.stack([_cubic(tuple(p), temp / 10.0) for p in entry["poly"]], axis=0), 0.0, None
     )
     dwidth = np.diff(edges).reshape((-1,) + (1,) * temp.ndim)
-    psi_edges = np.concatenate([np.zeros((1,) + temp.shape), np.cumsum(c_fine * dwidth, axis=0)], axis=0)
+    psi_edges = np.concatenate(
+        [np.zeros((1,) + temp.shape), np.cumsum(c_fine * dwidth, axis=0)], axis=0
+    )
     return np.clip(_psi_at(edges, psi_edges, float(dod)), 0.0, None)
+
+
+def _test_time_calendar_fade(
+    chemistry: str,
+    cycle_test_duration_years: float,
+    *,
+    reference_temperature_degc: float,
+    calendar_fade_scale: float,
+    calendar_mean_soc: float,
+    usable_soh_budget: float,
+) -> float:
+    """Calendar ageing inside the datasheet rating test, ``phi * Q_cal(tau_test)`` at T_ref."""
+    try:
+        tau = float(cycle_test_duration_years)
+    except (TypeError, ValueError) as exc:
+        raise InputValidationError(
+            "battery cycle_test_duration_years is required and must be a number of years in (0, 20]."
+        ) from exc
+    if not np.isfinite(tau) or not (0.0 < tau <= 20.0):
+        raise InputValidationError(
+            "battery cycle_test_duration_years must be a number of years in (0, 20]; "
+            f"got {cycle_test_duration_years!r}."
+        )
+    calendar_during_test = float(calendar_fade_scale) * float(
+        calendar_fade_fraction(
+            chemistry, calendar_mean_soc, np.array([float(reference_temperature_degc)]), tau
+        )[0]
+    )
+    if calendar_during_test >= float(usable_soh_budget):
+        raise InputValidationError(
+            f"battery cycle_test_duration_years: with tau={tau:g} y the rating test's own "
+            f"calendar ageing is Q_cal(tau)={calendar_during_test:.4f} of nameplate "
+            f"(calendar_fade_scale={float(calendar_fade_scale):g}), which already reaches the "
+            f"usable SoH budget B={float(usable_soh_budget):.4f}. Nothing is left to attribute to "
+            "cycling, so the cycle channel cannot be calibrated; check the test duration, "
+            "end_of_life_soh and calendar_fade_scale."
+        )
+    return calendar_during_test
 
 
 def cycle_life_scaling(
@@ -410,7 +583,7 @@ def cycle_life_scaling(
     usable_soh_budget: float,
     reference_dod: float = DEFAULT_CYCLE_LIFE_REFERENCE_DOD,
     reference_temperature_degc: float = DEFAULT_CYCLE_LIFE_REFERENCE_TEMPERATURE_C,
-    cycle_test_duration_years: float | None = None,
+    cycle_test_duration_years: float,
     calendar_fade_scale: float = 1.0,
     calendar_mean_soc: float = 0.6,
 ) -> float:
@@ -420,14 +593,12 @@ def cycle_life_scaling(
     "N_user cycles at ref_dod and ref_T take the cell from SoH0 to SoH_eol" holds exactly.
     Returns 1.0 (raw fitted shape) when no rated cycle life is given.
 
-    ``cycle_test_duration_years`` corrects the double count the datasheet anchor hides: the
-    cells in the rating test also age by calendar while the test runs, so pinning the cycle
-    channel to the whole budget attributes that calendar ageing to cycling, and the model's own
-    calendar channel then counts it again. Supplying the test duration re-pins against
-    ``budget - Q_cal(tau_test)`` instead, which makes the coefficient smaller. Left as ``None``
-    the behaviour is unchanged, and the cycle channel is knowingly 18-23 % pessimistic for a
-    continuous test (about 2x for one cycle per day). Datasheets do not state the duration,
-    which is why this is an input and not a constant.
+    ``cycle_test_duration_years`` removes the double count the datasheet anchor hides:
+    the cells in the rating test also age by calendar while the test
+    runs, so pinning the cycle channel to the whole budget would attribute that calendar ageing
+    to cycling, and the model's own calendar channel would count it again. The calibration
+    therefore pins against ``budget - phi * Q_cal(tau_test)`` at the rating temperature.
+    Datasheets do not state the duration, which is why it is an input and not a constant.
     """
     chem = normalize_chemistry(chemistry)
     if (
@@ -445,26 +616,14 @@ def cycle_life_scaling(
     if not (0.0 < ref_dod <= 1.0):
         raise InputValidationError("battery cycle_life_reference_dod must be within (0, 1].")
 
-    if cycle_test_duration_years is not None:
-        tau = float(cycle_test_duration_years)
-        if tau <= 0.0:
-            raise InputValidationError(
-                "battery cycle_test_duration_years must be > 0 when provided."
-            )
-        calendar_during_test = float(calendar_fade_scale) * float(
-            calendar_fade_fraction(
-                chem, calendar_mean_soc, np.array([float(reference_temperature_degc)]), tau
-            )[0]
-        )
-        if calendar_during_test >= budget:
-            raise InputValidationError(
-                f"battery cycle_test_duration_years={tau:g} y implies "
-                f"{100.0 * calendar_during_test:.1f} % of calendar fade during the rating test, "
-                f"which already exceeds the usable SoH budget of {100.0 * budget:.1f} %. "
-                "The cycle channel cannot be re-pinned against a non-positive remainder; check "
-                "the test duration, end_of_life_soh and calendar_fade_scale."
-            )
-        budget = budget - calendar_during_test
+    budget = budget - _test_time_calendar_fade(
+        chem,
+        cycle_test_duration_years,
+        reference_temperature_degc=reference_temperature_degc,
+        calendar_fade_scale=calendar_fade_scale,
+        calendar_mean_soc=calendar_mean_soc,
+        usable_soh_budget=budget,
+    )
 
     fade_per_reference_cycle = float(
         _psi_raw(chem, ref_dod, np.array([float(reference_temperature_degc)]))[0]
@@ -472,6 +631,56 @@ def cycle_life_scaling(
     if fade_per_reference_cycle <= 0.0:
         return 1.0
     return budget / (float(user_cycle_life) * fade_per_reference_cycle)
+
+
+def cycle_calibration_summary(
+    chemistry: str,
+    user_cycle_life: float | None,
+    *,
+    usable_soh_budget: float,
+    reference_dod: float = DEFAULT_CYCLE_LIFE_REFERENCE_DOD,
+    reference_temperature_degc: float = DEFAULT_CYCLE_LIFE_REFERENCE_TEMPERATURE_C,
+    cycle_test_duration_years: float,
+    calendar_fade_scale: float = 1.0,
+    calendar_mean_soc: float = 0.6,
+) -> dict[str, float]:
+    """The datasheet calibration in three numbers, for traceability.
+
+    ``lambda_cyc``               magnitude factor applied to the fitted Psi shape
+    ``c_at_tref``                c at the datasheet point (reference depth and temperature)
+    ``test_time_calendar_fade``  calendar ageing inside the rating test, phi * Q_cal(tau)
+
+    By construction N_rated * reference_dod * c_at_tref + test_time_calendar_fade equals the
+    usable SoH budget: replaying the datasheet test consumes exactly B.
+    """
+    chem = normalize_chemistry(chemistry)
+    lambda_cyc = cycle_life_scaling(
+        chem,
+        user_cycle_life,
+        usable_soh_budget=usable_soh_budget,
+        reference_dod=reference_dod,
+        reference_temperature_degc=reference_temperature_degc,
+        cycle_test_duration_years=cycle_test_duration_years,
+        calendar_fade_scale=calendar_fade_scale,
+        calendar_mean_soc=calendar_mean_soc,
+    )
+    t_ref = np.array([float(reference_temperature_degc)])
+    c_at_tref = (
+        float(_psi_raw(chem, float(reference_dod), t_ref)[0]) / float(reference_dod) * lambda_cyc
+    )
+    test_calendar = _test_time_calendar_fade(
+        chem,
+        cycle_test_duration_years,
+        reference_temperature_degc=reference_temperature_degc,
+        calendar_fade_scale=calendar_fade_scale,
+        calendar_mean_soc=calendar_mean_soc,
+        usable_soh_budget=usable_soh_budget,
+    )
+    return {
+        "lambda_cyc": float(lambda_cyc),
+        "c_at_tref": c_at_tref,
+        "test_time_calendar_fade": test_calendar,
+    }
 
 
 def cycle_fade_coefficient(
@@ -483,7 +692,7 @@ def cycle_fade_coefficient(
     usable_soh_budget: float = 0.2,
     reference_dod: float = DEFAULT_CYCLE_LIFE_REFERENCE_DOD,
     reference_temperature_degc: float = DEFAULT_CYCLE_LIFE_REFERENCE_TEMPERATURE_C,
-    cycle_test_duration_years: float | None = None,
+    cycle_test_duration_years: float,
     calendar_fade_scale: float = 1.0,
     calendar_mean_soc: float | None = None,
 ) -> dict[str, Any]:
@@ -491,11 +700,13 @@ def cycle_fade_coefficient(
 
     Units: fraction of nameplate capacity lost per unit of depth-fraction traversed, i.e. ``c``
     times kWh of DC discharge gives kWh of capacity lost -- independent of nameplate, which is
-    what keeps the fade definition linear.
+    what keeps the fade definition linear. ``c`` is per kWh DISCHARGED; per kWh of charge plus
+    discharge throughput the coefficient is ``beta = c / 2``, which is how the LP books it.
 
-    ``temperature_degc`` is CELL temperature (outdoor air plus the enclosure rise), not ambient:
-    the distillation already contains cell self-heating and the pack-to-air offset, so the
-    correct input is the air temperature around the pack.
+    ``temperature_degc`` is the air temperature around the pack (outdoor air plus the enclosure
+    rise), not outdoor air. The cycle law is evaluated at that air temperature, as in its
+    sources: the Olmos law and the 25/45 degC datasheet ratings behind X_T are climate-chamber
+    temperatures, so cell self-heating is already inside them and is not added again.
     """
     chem = normalize_chemistry(chemistry)
     dod = float(depth_of_discharge)
@@ -524,7 +735,9 @@ def cycle_fade_coefficient(
         reference_temperature_degc=reference_temperature_degc,
         cycle_test_duration_years=cycle_test_duration_years,
         calendar_fade_scale=calendar_fade_scale,
-        calendar_mean_soc=(1.0 - dod / 2.0) if calendar_mean_soc is None else float(calendar_mean_soc),
+        calendar_mean_soc=(1.0 - dod / 2.0)
+        if calendar_mean_soc is None
+        else float(calendar_mean_soc),
     )
     return {
         "c": _psi_raw(chem, dod, temp) / dod * scaling,
@@ -542,21 +755,24 @@ def coefficient_curve_preview(
     *,
     chemistry: str,
     depth_of_discharge: float,
+    cycle_test_duration_years: float,
+    service_life_years: int,
+    calendar_temperature_degc: float,
     user_cycle_life: float | None = None,
     usable_soh_budget: float = 0.2,
     reference_dod: float = DEFAULT_CYCLE_LIFE_REFERENCE_DOD,
     reference_temperature_degc: float = DEFAULT_CYCLE_LIFE_REFERENCE_TEMPERATURE_C,
-    calendar_reference_years: float = 10.0,
     calendar_fade_scale: float = 1.0,
     temp_min: float = 10.0,
     temp_max: float = 50.0,
     n_points: int = 41,
-) -> dict[str, np.ndarray]:
-    """Both coefficient curves on a dense CELL-temperature grid, for the input preview.
+) -> dict[str, Any]:
+    """The two coefficient fields the LP reads, for the input preview.
 
-    ``cycle_fade_coefficient`` is per kWh discharged; ``calendar_rate_per_year`` is per kWh
-    of nameplate per year and depends on the horizon it is linearised over, so the preview
-    states its own ``calendar_reference_years``.
+    ``cycle_fade_coefficient`` is ``c(T)`` per kWh discharged on a dense air-temperature grid.
+    ``calendar_fade_by_age`` is the annual calendar fade of one cohort at ages
+    ``0 .. service_life_years - 1``, at the constant ``calendar_temperature_degc`` (the
+    Arrhenius-effective temperature of the project); it sums to ``phi * Q_cal(T, L)``.
     """
     grid = np.linspace(float(temp_min), float(temp_max), int(n_points))
     soc_mean = 1.0 - float(depth_of_discharge) / 2.0
@@ -572,18 +788,27 @@ def coefficient_curve_preview(
             usable_soh_budget=usable_soh_budget,
             reference_dod=reference_dod,
             reference_temperature_degc=reference_temperature_degc,
+            cycle_test_duration_years=cycle_test_duration_years,
+            calendar_fade_scale=calendar_fade_scale,
+            calendar_mean_soc=soc_mean,
         )["c"]
-    calendar = calendar_rate_per_year(
+    life = int(service_life_years)
+    if life < 1:
+        raise InputValidationError("battery service life must be at least one year.")
+    ages = np.arange(life, dtype=float)
+    calendar = calendar_fade_by_age(
         chemistry,
         soc_mean,
-        grid,
-        reference_years=calendar_reference_years,
+        np.full(life, float(calendar_temperature_degc)),
+        ages,
         scale=calendar_fade_scale,
     )
     return {
         "temperature_degc": grid,
         "cycle_fade_coefficient": cycle,
-        "calendar_rate_per_year": calendar,
-        "calendar_reference_years": float(calendar_reference_years),
+        "age_years": ages,
+        "calendar_fade_by_age": calendar,
+        "calendar_temperature_degc": float(calendar_temperature_degc),
+        "service_life_years": life,
         "calendar_mean_soc": float(soc_mean),
     }

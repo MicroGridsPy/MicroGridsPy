@@ -108,6 +108,18 @@ def replacement_cycle_age(sets: xr.Dataset, lifetime_years: xr.DataArray | float
     return xr.where(active, age, 0.0)
 
 
+def cohort_age(sets: xr.Dataset, lifetime_years: xr.DataArray | float) -> xr.DataArray:
+    """Whole years since the cohort in service was commissioned, (inv_step, year).
+
+    0 in a commissioning or replacement year, NaN where no cohort is in service. The
+    semi-empirical calendar channel is indexed by this age.
+    """
+    age = (replacement_cycle_age(sets, lifetime_years) - 1.0).where(
+        replacement_active_mask(sets) > 0.0
+    )
+    return age.transpose("inv_step", "year")
+
+
 def replacement_commission_mask(
     sets: xr.Dataset, lifetime_years: xr.DataArray | float
 ) -> xr.DataArray:

@@ -21,14 +21,17 @@ from microgridspy.multi_year_model.variables import initialize_vars
 
 def _with_fixed_om(data: xr.Dataset) -> xr.Dataset:
     data = data.copy()
-    for name, share in (("res_fixed_om_share_per_year", 0.02),
-                        ("battery_fixed_om_share_per_year", 0.03),
-                        ("generator_fixed_om_share_per_year", 0.04)):
+    for name, share in (
+        ("res_fixed_om_share_per_year", 0.02),
+        ("battery_fixed_om_share_per_year", 0.03),
+        ("generator_fixed_om_share_per_year", 0.04),
+    ):
         data[name] = xr.full_like(data[name], share)
     # a capital grant: the objective charges fixed O&M on the GROSS asset value
     data["res_grant_share_of_capex"] = xr.full_like(data["res_grant_share_of_capex"], 0.3)
     data["res_inverter_fixed_om_share_per_year"] = xr.full_like(
-        data["res_inverter_fixed_om_share_per_year"], 0.01)
+        data["res_inverter_fixed_om_share_per_year"], 0.01
+    )
     return data
 
 
@@ -41,9 +44,16 @@ def _solved_results():
     initialize_objective(sets, data, vars_dict, model)
     solution = _solve_with_highs_or_skip(model)
     results = build_multi_year_results(
-        project_name="cashflow_npc", sets=sets, data=data, vars=vars_dict, solution=solution,
-        objective_value=float(model.objective.value), status="optimal", solver="highs",
-        results_dir=None, source="session",
+        project_name="cashflow_npc",
+        sets=sets,
+        data=data,
+        vars=vars_dict,
+        solution=solution,
+        objective_value=float(model.objective.value),
+        status="optimal",
+        solver="highs",
+        results_dir=None,
+        source="session",
     )
     return model, results
 
@@ -59,17 +69,25 @@ def test_opex_carries_every_fixed_om_term():
     costs = results.scenario_costs_yearly
     expected = costs[costs["scenario"] == "Expected"].set_index("year")
     cash = results.cashflows_discounted.set_index("year")
-    fixed = expected[["fixed_om_res", "fixed_om_res_inverter", "fixed_om_battery",
-                      "fixed_om_battery_inverter", "fixed_om_generator"]].sum(axis=1)
-    assert (expected["fixed_om_res"] + expected["fixed_om_battery"]
-            + expected["fixed_om_generator"]).sum() > 0  # the fixture really has fixed O&M
+    fixed = expected[
+        [
+            "fixed_om_res",
+            "fixed_om_res_inverter",
+            "fixed_om_battery",
+            "fixed_om_battery_inverter",
+            "fixed_om_generator",
+        ]
+    ].sum(axis=1)
+    assert (
+        expected["fixed_om_res"] + expected["fixed_om_battery"] + expected["fixed_om_generator"]
+    ).sum() > 0  # the fixture really has fixed O&M
     pd_diff = cash["opex_expected"] - (expected["fuel_cost"] + fixed)
     assert pd_diff.abs().max() == pytest.approx(0.0, abs=1e-6)
 
 
 def test_reported_npc_follows_the_cash_flows_without_objective_value():
     """mgp.solve -> export passes no objective value, so reporting_summary falls back on the
-    cash-flow sum: that is the path every campaign result went through."""
+    cash-flow sum: that is the path every scripted run goes through."""
     sets = _base_sets()
     data = _with_fixed_om(_base_data())
     model = lp.Model()
@@ -78,10 +96,18 @@ def test_reported_npc_follows_the_cash_flows_without_objective_value():
     initialize_objective(sets, data, vars_dict, model)
     solution = _solve_with_highs_or_skip(model)
     results = build_multi_year_results(
-        project_name="cashflow_npc", sets=sets, data=data, vars=vars_dict, solution=solution,
-        objective_value=None, status="optimal", solver="highs", results_dir=None,
+        project_name="cashflow_npc",
+        sets=sets,
+        data=data,
+        vars=vars_dict,
+        solution=solution,
+        objective_value=None,
+        status="optimal",
+        solver="highs",
+        results_dir=None,
         source="session",
     )
     summary = results.reporting_summary.set_index("row_label")["value"]
     assert float(summary["Net Present Cost (Expected)"]) == pytest.approx(
-        float(model.objective.value), rel=1e-5)
+        float(model.objective.value), rel=1e-5
+    )

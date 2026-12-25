@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +9,9 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from microgridspy.data_pipeline.battery_degradation_coefficients import (
+    calendar_within_year_shares,
+)
 from microgridspy.export.common import (
     InputValidationError,
     ensure_results_dir,
@@ -28,6 +31,7 @@ from microgridspy.io.vintage_labels import (
     vintage_label_for_step,
 )
 from microgridspy.multi_year_model.lifecycle import (
+    cohort_age,
     discounted_annuity_tail_memo,
     map_inv_step_to_year,
     repeating_degradation_factor,
@@ -73,6 +77,9 @@ class MultiYearResults:
     reporting_summary: pd.DataFrame
     results_dir: Path | None = None
     source: str = "session"
+    # Per-cohort, per-year battery state of health at the start and at the END of each year
+    # (semi-empirical degradation only; empty otherwise).
+    battery_soh_by_year: pd.DataFrame = field(default_factory=pd.DataFrame)
 
     def to_excel(self, out_dir: Path | None = None) -> dict:
         """Write these results to CSV/Excel files.
@@ -393,6 +400,129 @@ def _battery_capacity_tables(
     return active_energy_by_step, active_inv_power_by_step
 
 
+def _battery_state_by_cohort(
+    *,
+    sets: xr.Dataset,
+    vars: dict[str, Any],
+    solution: xr.Dataset | None,
+    p: Any,
+) -> tuple[Any, Any, Any, Any]:
+    """Usable energy at the START of each year, both annual fades and the nameplate, per cohort.
+
+    All four are indexed by (year, scenario, inv_step). The usable energy is the physical
+    reconstruction, not the raw LP state: the regularizer only nudges that state tight and it
+    can stay slack-low in degenerate corners, so the year-link recursion is replayed from the
+    initial SoH and the (equality-tight) fade solutions. Entries are None when the run has no
+    degradation state.
+    """
+    raw_bcycle = get_var_solution(vars_dict=vars, solution=solution, name="battery_cycle_fade")
+    raw_bcalendar = get_var_solution(
+        vars_dict=vars, solution=solution, name="battery_calendar_fade"
+    )
+    raw_beff = get_var_solution(
+        vars_dict=vars, solution=solution, name="battery_effective_energy_capacity"
+    )
+    nominal_available = None
+    if (
+        isinstance(raw_beff, xr.DataArray)
+        and isinstance(raw_bcycle, xr.DataArray)
+        and p.battery_nominal_capacity_kwh is not None
+        and p.battery_calendar_lifetime_years is not None
+        and p.battery_initial_soh is not None
+    ):
+        bat_units_sol = get_var_solution(vars_dict=vars, solution=solution, name="battery_units")
+        if isinstance(bat_units_sol, xr.DataArray):
+            nominal_available = (
+                (bat_units_sol * p.battery_nominal_capacity_kwh)
+                * replacement_active_mask(sets)
+                * repeating_degradation_factor(
+                    sets,
+                    p.battery_calendar_lifetime_years,
+                    p.battery_capacity_degradation_rate_per_year,
+                )
+            )
+            nominal_available = nominal_available.expand_dims(
+                scenario=sets.coords["scenario"]
+            ).transpose("year", "scenario", "inv_step")
+            raw_beff = _physical_effective_capacity(
+                calendar_fade_year=(
+                    raw_bcalendar if isinstance(raw_bcalendar, xr.DataArray) else None
+                ),
+                nominal_available=nominal_available,
+                cycle_fade_year=raw_bcycle,
+                commission=replacement_commission_mask(sets, p.battery_calendar_lifetime_years),
+                soh0=float(np.asarray(p.battery_initial_soh.values).reshape(-1)[0]),
+            )
+    return raw_beff, raw_bcycle, raw_bcalendar, nominal_available
+
+
+BATTERY_SOH_COLUMNS = [
+    "year",
+    "scenario",
+    "inv_step",
+    "nominal_kwh",
+    "soh_start_of_year",
+    "soh_end_of_year",
+]
+# Smallest cohort with a state of health. A barrier solve without crossover leaves residues of
+# about 1e-7 kWh where the optimum has no battery.
+MIN_COHORT_KWH = 1e-3
+
+
+def build_battery_soh_by_year_table_multi_year(
+    *,
+    sets: xr.Dataset,
+    data: xr.Dataset,
+    vars: dict[str, Any],
+    solution: xr.Dataset | None,
+) -> pd.DataFrame:
+    """State of health per year, scenario and cohort, at the start and at the end of the year.
+
+    ``soh_start_of_year`` is E_y / E_nom -- the state the (D6) recursion carries, and what
+    ``battery_soh`` in the dispatch table reports. ``soh_end_of_year`` is
+    (E_y - F_cyc,y - F_cal,y) / E_nom, the state the end-of-life floor (D2) is tested on. A
+    cohort is retired at its last end-of-year state, so that is the number to compare with
+    ``end_of_life_soh``. Inactive (year, cohort) pairs are dropped.
+    """
+    p = get_params(data)
+    eff, cycle, calendar, nominal = _battery_state_by_cohort(
+        sets=sets, vars=vars, solution=solution, p=p
+    )
+    if not all(isinstance(x, xr.DataArray) for x in (eff, cycle, nominal)):
+        return pd.DataFrame(columns=BATTERY_SOH_COLUMNS)
+    calendar = calendar if isinstance(calendar, xr.DataArray) else xr.zeros_like(cycle)
+    nominal = nominal.transpose("year", "scenario", "inv_step")
+    frame = (
+        xr.Dataset(
+            {
+                "nominal_kwh": nominal,
+                "start": eff.transpose("year", "scenario", "inv_step"),
+                "end": (eff - cycle - calendar).transpose("year", "scenario", "inv_step"),
+            }
+        )
+        .to_dataframe()
+        .reset_index()
+    )
+    frame = frame[frame["nominal_kwh"] > MIN_COHORT_KWH].copy()
+    frame["soh_start_of_year"] = frame["start"] / frame["nominal_kwh"]
+    frame["soh_end_of_year"] = frame["end"] / frame["nominal_kwh"]
+    for col in ("year", "scenario", "inv_step"):
+        frame[col] = frame[col].astype(str)
+    return frame[BATTERY_SOH_COLUMNS].reset_index(drop=True)
+
+
+def soh_end_of_cohort(battery_soh_by_year: pd.DataFrame) -> float:
+    """Lowest end-of-year state of health over all years, scenarios and cohorts (NaN if none).
+
+    This is the state a cohort is actually retired at; under the end-of-life floor it may not be
+    below ``end_of_life_soh``.
+    """
+    if battery_soh_by_year is None or battery_soh_by_year.empty:
+        return float("nan")
+    values = pd.to_numeric(battery_soh_by_year["soh_end_of_year"], errors="coerce").dropna()
+    return float(values.min()) if len(values) else float("nan")
+
+
 def build_dispatch_timeseries_table_multi_year(
     *,
     sets: xr.Dataset,
@@ -440,66 +570,63 @@ def build_dispatch_timeseries_table_multi_year(
     bdis_loss = _sum_if_has_inv_step(
         get_var_solution(vars_dict=vars, solution=solution, name="battery_discharge_loss")
     )
-    raw_bcycle = get_var_solution(vars_dict=vars, solution=solution, name="battery_cycle_fade")
-    raw_bcalendar = get_var_solution(
-        vars_dict=vars, solution=solution, name="battery_calendar_fade"
+    raw_beff, raw_bcycle, raw_bcalendar, _ = _battery_state_by_cohort(
+        sets=sets, vars=vars, solution=solution, p=p
     )
-    raw_beff = get_var_solution(
-        vars_dict=vars, solution=solution, name="battery_effective_energy_capacity"
-    )
-    # Reported SoH must reflect the physical effective capacity, not the raw LP state
-    # variable, which the regularizer only nudges tight (it can stay slack-low in
-    # degenerate corners). Rebuild it from the initial SoH and the reliable cycle-fade
-    # solution via the year-link recursion.
-    if (
-        isinstance(raw_beff, xr.DataArray)
-        and isinstance(raw_bcycle, xr.DataArray)
-        and p.battery_nominal_capacity_kwh is not None
-        and p.battery_calendar_lifetime_years is not None
-        and p.battery_initial_soh is not None
-    ):
-        bat_units_sol = get_var_solution(vars_dict=vars, solution=solution, name="battery_units")
-        if isinstance(bat_units_sol, xr.DataArray):
-            nominal_available = (
-                (bat_units_sol * p.battery_nominal_capacity_kwh)
-                * replacement_active_mask(sets)
-                * repeating_degradation_factor(
-                    sets,
-                    p.battery_calendar_lifetime_years,
-                    p.battery_capacity_degradation_rate_per_year,
-                )
-            )
-            nominal_available = nominal_available.expand_dims(
-                scenario=sets.coords["scenario"]
-            ).transpose("year", "scenario", "inv_step")
-            raw_beff = _physical_effective_capacity(
-                calendar_fade_year=(
-                    raw_bcalendar if isinstance(raw_bcalendar, xr.DataArray) else None
-                ),
-                nominal_available=nominal_available,
-                cycle_fade_year=raw_bcycle,
-                commission=replacement_commission_mask(sets, p.battery_calendar_lifetime_years),
-                soh0=float(np.asarray(p.battery_initial_soh.values).reshape(-1)[0]),
-            )
     # battery_cycle_fade is an ANNUAL (year, scenario, inv_step) variable. For the per-hour
-    # dispatch table, reconstruct the hourly fade from the coefficient and the DC-side flow:
-    # fade_t = c(T)_t * discharge_dc_t. Discharge only, matching the constraint that defines
-    # it -- a coefficient on charge plus discharge would double the reported fade.
+    # dispatch table, reconstruct the hourly fade from the coefficient and the DC-side flows,
+    # exactly as the constraint that defines it: fade_t = 0.5 * c(T)_t * (charge_dc_t +
+    # discharge_dc_t), with c per kWh discharged and 0.5 * c = beta per kWh of throughput.
     cycle_coefficient = (
         data.get("battery_cycle_fade_coefficient") if isinstance(data, xr.Dataset) else None
     )
-    if cycle_coefficient is not None and isinstance(bdis_dc, xr.DataArray):
-        bcycle = (cycle_coefficient * bdis_dc).transpose(*bdis_dc.dims)
+    if (
+        cycle_coefficient is not None
+        and isinstance(bdis_dc, xr.DataArray)
+        and isinstance(bch_dc, xr.DataArray)
+    ):
+        bcycle = (0.5 * cycle_coefficient * (bch_dc + bdis_dc)).transpose(*bdis_dc.dims)
     else:
         bcycle = None
-    # Calendar fade is an annual FLOW with no hourly structure (r_cal times nameplate), so it
-    # is spread uniformly across the year's periods rather than repeated: summing the column
-    # over a year reproduces the annual value, exactly as the reconstructed cycle-fade column
-    # does. States (usable energy, SoH) are repeated instead -- see
-    # _broadcast_year_state_to_period -- because a state is not additive over hours.
-    bcalendar = _broadcast_year_state_to_period(_sum_if_has_inv_step(raw_bcalendar), sets)
-    if isinstance(bcalendar, xr.DataArray):
-        bcalendar = bcalendar / float(sets.sizes["period"])
+    # Calendar fade is an annual FLOW in the LP (r_cal(y, k) times nameplate, r_cal indexed
+    # by cohort age). For the per-hour table it is spread across the year's periods, not
+    # repeated, so summing the column over a year reproduces the annual value, exactly as the
+    # reconstructed cycle-fade column does. In semi-empirical mode the spread follows the
+    # t**c1 law inside the year (front-loaded in a cohort's first year); otherwise it is even.
+    # States (usable energy, SoH) are repeated instead -- see _broadcast_year_state_to_period
+    # -- because a state is not additive over hours.
+    calendar_field = (
+        data.get("battery_calendar_fade_fraction_by_age") if isinstance(data, xr.Dataset) else None
+    )
+    if (
+        isinstance(raw_bcalendar, xr.DataArray)
+        and "inv_step" in raw_bcalendar.dims
+        and calendar_field is not None
+        and p.battery_calendar_lifetime_years is not None
+    ):
+        age = cohort_age(sets, p.battery_calendar_lifetime_years).reindex(
+            inv_step=calendar_field.coords["inv_step"], year=calendar_field.coords["year"]
+        )
+        field_iy = calendar_field.transpose("inv_step", "year")
+        shares = xr.DataArray(
+            calendar_within_year_shares(
+                str(calendar_field.attrs.get("chemistry", "LFP")),
+                field_iy.values,
+                age.values,
+                int(sets.sizes["period"]),
+            ),
+            coords={
+                "inv_step": field_iy.coords["inv_step"],
+                "year": field_iy.coords["year"],
+                "period": sets.coords["period"],
+            },
+            dims=("inv_step", "year", "period"),
+        )
+        bcalendar = (raw_bcalendar * shares).sum("inv_step").transpose("period", "year", "scenario")
+    else:
+        bcalendar = _broadcast_year_state_to_period(_sum_if_has_inv_step(raw_bcalendar), sets)
+        if isinstance(bcalendar, xr.DataArray):
+            bcalendar = bcalendar / float(sets.sizes["period"])
     beff = _broadcast_year_state_to_period(_sum_if_has_inv_step(raw_beff), sets)
     _, bat_inv_active = _battery_capacity_tables(sets=sets, data=data, vars=vars, solution=solution)
     bat_inv_active_total = _broadcast_year_state_to_period(bat_inv_active.sum("inv_step"), sets)
@@ -1434,6 +1561,19 @@ def build_discounted_cashflows_table_multi_year(
             )
             * p.emission_cost_per_kgco2e
         )
+    if (
+        p.is_grid_on()
+        and isinstance(gimp, xr.DataArray)
+        and p.grid_transmission_efficiency is not None
+        and p.grid_emissions_factor_kgco2e_per_kwh is not None
+        and p.emission_cost_per_kgco2e is not None
+    ):
+        ext_y_s = (
+            ext_y_s
+            + (gimp * p.grid_transmission_efficiency).sum("period")
+            * p.grid_emissions_factor_kgco2e_per_kwh
+            * p.emission_cost_per_kgco2e
+        )
 
     commission_res = replacement_commission_mask(sets, res_life)
     commission_bat = replacement_commission_mask(sets, bat_life)
@@ -1570,7 +1710,6 @@ def build_scenario_costs_table_multi_year(
         p.res_inverter_specific_investment_cost_per_kw_ac,
     )
     res_dc_ac_ratio = require_data_array("res_dc_ac_ratio", p.res_dc_ac_ratio)
-    res_grant = require_data_array("res_grant_share_of_capex", p.res_grant_share_of_capex)
     bat_nom = require_data_array("battery_nominal_capacity_kwh", p.battery_nominal_capacity_kwh)
     bat_capex = require_data_array(
         "battery_specific_investment_cost_per_kwh", p.battery_specific_investment_cost_per_kwh
@@ -1620,8 +1759,6 @@ def build_scenario_costs_table_multi_year(
             (res_gen * subsidy).sum("period").sum("resource"), sets
         )
 
-    res_inv = res_units * res_nom * res_capex * (1.0 - res_grant)
-    res_inv_inverter = (res_units * res_nom / res_dc_ac_ratio) * res_inv_capex * (1.0 - res_grant)
     bat_inv = bat_units * bat_nom * bat_capex
     bat_inv_converter = bat_inv_power * bat_inv_capex
     gen_inv = gen_units * gen_nom * gen_capex
@@ -2223,6 +2360,7 @@ def build_multi_year_results_from_tables(
     investment_summary_df: pd.DataFrame | None = None,
     yearly_expected_df: pd.DataFrame | None = None,
     reporting_summary_df: pd.DataFrame | None = None,
+    battery_soh_by_year_df: pd.DataFrame | None = None,
     results_dir: Path | None = None,
     source: str = "files",
     metadata: dict[str, Any] | None = None,
@@ -2309,6 +2447,31 @@ def build_multi_year_results_from_tables(
             else None,
         )
     )
+    battery_soh_by_year = (
+        battery_soh_by_year_df.copy()
+        if isinstance(battery_soh_by_year_df, pd.DataFrame)
+        else pd.DataFrame(columns=BATTERY_SOH_COLUMNS)
+    )
+    if not battery_soh_by_year.empty and "Battery SoH end of cohort (min)" not in set(
+        reporting_summary.get("row_label", pd.Series(dtype=str)).astype(str)
+    ):
+        reporting_summary = pd.concat(
+            [
+                reporting_summary,
+                pd.DataFrame(
+                    [
+                        {
+                            "section": "summary_metrics",
+                            "row_label": "Battery SoH end of cohort (min)",
+                            "year": "",
+                            "unit": "-",
+                            "value": soh_end_of_cohort(battery_soh_by_year),
+                        }
+                    ]
+                ),
+            ],
+            ignore_index=True,
+        )
     meta = dict(metadata or {})
     meta.setdefault("project_name", project_name)
     meta.setdefault("formulation", MULTI_YEAR)
@@ -2334,6 +2497,7 @@ def build_multi_year_results_from_tables(
         reporting_summary=reporting_summary,
         results_dir=results_dir,
         source=source,
+        battery_soh_by_year=battery_soh_by_year,
     )
 
 
@@ -2378,6 +2542,9 @@ def build_multi_year_results(
     scenario_costs = build_scenario_costs_table_multi_year(
         sets=sets, data=data, vars=vars, solution=solution
     )
+    battery_soh_by_year = build_battery_soh_by_year_table_multi_year(
+        sets=sets, data=data, vars=vars, solution=solution
+    )
     return build_multi_year_results_from_tables(
         project_name=project_name,
         data=data,
@@ -2392,6 +2559,7 @@ def build_multi_year_results(
         kpis_yearly_df=kpis,
         cashflows_discounted_df=cash,
         scenario_costs_yearly_df=scenario_costs,
+        battery_soh_by_year_df=battery_soh_by_year,
         results_dir=results_dir,
         source=source,
         metadata={
@@ -2462,6 +2630,7 @@ def export_multi_year_results_package(
             "yearly_expected.csv": results.yearly_expected,
             "investment_summary.csv": results.investment_summary,
             "reporting_summary.csv": results.reporting_summary,
+            "battery_soh_by_year.csv": results.battery_soh_by_year,
         },
     )
 

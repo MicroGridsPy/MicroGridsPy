@@ -290,7 +290,6 @@ def initialize_objective(
         "scenario"
     )  # scalar
 
-
     # Small anti-circulation penalty for grid import/export loops.
     if on_grid and grid_imp is not None:
         grid_throughput_s = grid_imp.sum("period")

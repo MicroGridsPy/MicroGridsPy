@@ -52,10 +52,7 @@ meta:
       battery_discharge_efficiency: Battery one-way discharging efficiency used directly
         in constant-efficiency mode and as the full-load baseline in curve mode.
       battery_initial_soc: Initial state of charge as a share of usable capacity.
-      battery_depth_of_discharge: Usable fraction of nominal battery capacity. When
-        cycle fade is enabled, the same value is also used as the reference DoD for
-        deriving the internal cycle-fade coefficient from cycle life and end-of-life
-        SoH.
+      battery_depth_of_discharge: Usable fraction of nominal battery capacity.
       battery_inverter_nominal_power_kw: Nominal inverter/converter power represented
         by one battery inverter unit. Installed battery inverter power equals inverter
         units multiplied by this value.
@@ -70,9 +67,8 @@ meta:
         battery capacity used as a planning/siting limit. It is not the physics reference
         for the current endogenous degradation model.
       battery_capacity_degradation_rate_per_year: Simplified exogenous annual reduction
-        in effective battery capacity. It remains active in the dynamic formulation
-        unless calendar fade is enabled; when calendar fade is enabled, this linear
-        term is ignored to avoid double-counting background ageing.
+        in effective battery capacity. It is ignored when semi-empirical degradation
+        is enabled, which models calendar ageing explicitly.
 
 # -----------------------------------------------------------------------------
 # Editable battery inputs.

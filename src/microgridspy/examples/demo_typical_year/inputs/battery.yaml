@@ -54,10 +54,7 @@ meta:
       battery_discharge_efficiency: Battery one-way discharging efficiency used directly
         in constant-efficiency mode and as the full-load baseline in curve mode.
       battery_initial_soc: Initial state of charge as a share of usable capacity.
-      battery_depth_of_discharge: Usable fraction of nominal battery capacity. When
-        cycle fade is enabled, the same value is also used as the reference DoD for
-        deriving the internal cycle-fade coefficient from cycle life and end-of-life
-        SoH.
+      battery_depth_of_discharge: Usable fraction of nominal battery capacity.
       battery_inverter_nominal_power_kw: Nominal inverter/converter power represented
         by one battery inverter unit. Installed battery inverter power equals inverter
         units multiplied by this value.

@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import math
+import warnings
 from functools import partial
 from pathlib import Path
 from typing import Any
-
-import warnings
 
 import numpy as np
 import pandas as pd
@@ -12,7 +12,9 @@ import xarray as xr
 
 from microgridspy.data_pipeline.battery_degradation_coefficients import (
     CALENDAR_FADE_SOURCES,
-    calendar_rate_per_year,
+    arrhenius_effective_temperature_c,
+    calendar_fade_by_age,
+    cycle_calibration_summary,
     cycle_fade_coefficient,
     implied_calendar_life,
     normalize_chemistry,
@@ -44,6 +46,7 @@ from microgridspy.io.formulation import MULTI_YEAR, TYPICAL_YEAR
 from microgridspy.io.jsonio import read_json, read_yaml
 from microgridspy.io.utils import project_paths, simulate_grid_availability_dynamic
 from microgridspy.io.vintage_labels import normalize_step_key
+from microgridspy.multi_year_model.lifecycle import cohort_age as _cohort_age
 
 # -----------------------------------------------------------------------------
 # helpers
@@ -206,13 +209,17 @@ def _load_load_demand_csv(
     # reshape accordingly: period x scenario x year
     mat3 = mat.reshape(n_p, n_s, n_y)
 
-    da = xr.DataArray(
-        mat3,
-        coords={"period": period_coord, "scenario": scenario_coord, "year": year_coord},
-        dims=("period", "scenario", "year"),
-        name="load_demand_kwh",
-        attrs={"units": "kWh", "source_file": str(path)},
-    ).transpose("year", "period", "scenario").copy()
+    da = (
+        xr.DataArray(
+            mat3,
+            coords={"period": period_coord, "scenario": scenario_coord, "year": year_coord},
+            dims=("period", "scenario", "year"),
+            name="load_demand_kwh",
+            attrs={"units": "kWh", "source_file": str(path)},
+        )
+        .transpose("year", "period", "scenario")
+        .copy()
+    )
 
     return da
 
@@ -294,13 +301,17 @@ def _load_ambient_temperature_csv(
     # with a length-1 scenario or resource axis carries a stride larger than its own
     # buffer, and bottleneck -- which xarray dispatches .mean()/.sum() to -- segfaults on
     # that layout. Materialising the transpose keeps every downstream reduction safe.
-    return xr.DataArray(
-        mat3,
-        coords={"period": period_coord, "scenario": scenario_coord, "year": year_coord},
-        dims=("period", "scenario", "year"),
-        name="ambient_temperature",
-        attrs={"units": "degC", "source_file": str(path)},
-    ).transpose("year", "period", "scenario").copy()
+    return (
+        xr.DataArray(
+            mat3,
+            coords={"period": period_coord, "scenario": scenario_coord, "year": year_coord},
+            dims=("period", "scenario", "year"),
+            name="ambient_temperature",
+            attrs={"units": "degC", "source_file": str(path)},
+        )
+        .transpose("year", "period", "scenario")
+        .copy()
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -431,18 +442,22 @@ def _load_resource_availability_csv(
     # -> reshape into (period, scenario, year, resource)
     arr = raw_num.reshape(n_p, n_s, n_y, n_r)
 
-    da = xr.DataArray(
-        arr,
-        coords={
-            "period": period_coord,
-            "scenario": scenario_coord,
-            "year": year_coord,
-            "resource": resource_coord,
-        },
-        dims=("period", "scenario", "year", "resource"),
-        name="renewable_availability_cf",
-        attrs={"units": "-", "source_file": str(path)},
-    ).transpose("year", "period", "scenario", "resource").copy()
+    da = (
+        xr.DataArray(
+            arr,
+            coords={
+                "period": period_coord,
+                "scenario": scenario_coord,
+                "year": year_coord,
+                "resource": resource_coord,
+            },
+            dims=("period", "scenario", "year", "resource"),
+            name="renewable_availability_cf",
+            attrs={"units": "-", "source_file": str(path)},
+        )
+        .transpose("year", "period", "scenario", "resource")
+        .copy()
+    )
 
     # Optional sanity checks for CF bounds (keep as warning-level in UI if you prefer)
     # Here we enforce hard validation because bad CFs silently poison results.
@@ -1873,22 +1888,20 @@ def _initialize_data_legacy(project_name: str, sets: xr.Dataset) -> xr.Dataset:
         inv_step_coord=inv_step_coord,
     )
     battery_loss_model = get_battery_loss_model_from_formulation(formulation)
-    try:
-        battery_degradation_settings = get_battery_degradation_settings(
-            formulation,
-            battery_loss_model=battery_loss_model,
-        )
-    except InputValidationError as exc:
-        raise InputValidationError(str(exc)) from exc
     battery_path = paths.inputs_dir / "battery.yaml"
+    battery_block = read_yaml(battery_path).get("battery", None)
+    battery_degradation_settings = get_battery_degradation_settings(
+        formulation,
+        battery_loss_model=battery_loss_model,
+        technical=battery_block.get("technical") if isinstance(battery_block, dict) else None,
+    )
     bat_params_ds = _load_battery_yaml(
         battery_path,
         scenario_coord=scenario_coord,
         inv_step_coord=inv_step_coord,
-        require_chemistry=bool(
-            battery_degradation_settings.get("coefficients_enabled", False)
-        ),
+        require_chemistry=bool(battery_degradation_settings.get("coefficients_enabled", False)),
     )
+    _check_service_life(bat_params_ds["battery_calendar_lifetime_years"].values)
     # Linear capacity fade: a flat exogenous yearly rate on the availability ceiling, the
     # same term the renewable and generator technologies carry. Set it to 0 to size without
     # ageing. In semi-empirical mode it is suppressed, because that mode carries calendar
@@ -1907,42 +1920,24 @@ def _initialize_data_legacy(project_name: str, sets: xr.Dataset) -> xr.Dataset:
     # second-life cells would need the fade knee this linear model cannot represent, and a
     # starting SoH below 1 also changes what the datasheet cycle-life calibration means.
     battery_degradation_settings["initial_soh"] = 1.0
-    battery_degradation_settings["end_of_life_soh"] = (
-        float(bat_params_ds["battery_end_of_life_soh"].item())
-        if "battery_end_of_life_soh" in bat_params_ds.data_vars
-        and np.isfinite(float(bat_params_ds["battery_end_of_life_soh"].item()))
-        else battery_degradation_settings.get("end_of_life_soh", None)
-    )
-    battery_degradation_settings["cycle_lifetime_to_eol_cycles"] = (
-        float(bat_params_ds["battery_cycle_lifetime_to_eol_cycles"].item())
-        if "battery_cycle_lifetime_to_eol_cycles" in bat_params_ds.data_vars
-        and np.isfinite(float(bat_params_ds["battery_cycle_lifetime_to_eol_cycles"].item()))
-        else battery_degradation_settings.get("cycle_lifetime_to_eol_cycles", None)
-    )
-    if battery_degradation_settings.get("coefficients_enabled", False):
-        for _key, _hint in (
-            (
-                "cycle_lifetime_to_eol_cycles",
-                "it pins the cycle-fade magnitude to the battery datasheet",
-            ),
-            (
-                "end_of_life_soh",
-                "it sets the end-of-life floor and the usable SoH budget that calibrates "
-                "cycle fade and bounds the derived service life",
-            ),
-        ):
-            if battery_degradation_settings.get(_key, None) is None:
-                raise InputValidationError(
-                    f"battery.yaml: battery.technical.{_key} is required when semi-empirical "
-                    f"battery degradation is enabled ({_hint})."
-                )
+    # The floor reads the value from the dataset and the calibration from the settings: keep
+    # them the same number wherever the user wrote it.
+    if battery_degradation_settings["coefficients_enabled"]:
+        for key in ("end_of_life_soh", "cycle_lifetime_to_eol_cycles"):
+            bat_params_ds[f"battery_{key}"] = xr.full_like(
+                bat_params_ds[f"battery_{key}"], battery_degradation_settings[key], dtype=float
+            )
 
     # ------------------------------------------------------------------
     # Semi-empirical degradation coefficients.
     #
-    # Two fields cross into the LP, both evaluated at CELL temperature:
-    #   battery_cycle_fade_coefficient (period, year, scenario)  c(T)   per kWh discharged
-    #   battery_calendar_rate_per_year (year)                    r_cal  per kWh nameplate
+    # Two fields cross into the LP, both evaluated at the enclosure-air temperature:
+    #   battery_cycle_fade_coefficient (period, year, scenario)
+    #       c(T_t), fraction of nameplate per kWh DISCHARGED; the LP books 0.5 * c on charge
+    #       plus discharge (beta = c / 2 per kWh of throughput).
+    #   battery_calendar_fade_fraction_by_age (year, inv_step)
+    #       r_cal(y, k), the calendar fade of cohort k in year y at its age, fraction of
+    #       nameplate per year, at the Arrhenius-effective temperature of year y.
     # and the service life is derived from them unless the user asserted one.
     # ------------------------------------------------------------------
     if battery_degradation_settings.get("coefficients_enabled", False):
@@ -1981,11 +1976,35 @@ def _initialize_data_legacy(project_name: str, sets: xr.Dataset) -> xr.Dataset:
             year_coord=year_coord,
         )
         # PVGIS reports 2 m OUTDOOR AIR temperature. Cells sit inside an enclosure that runs
-        # hotter, and the distilled cycle law already contains cell self-heating and the
-        # pack-to-air offset, so the right input is the air temperature around the pack.
+        # hotter, and the cycle law is read at the air temperature around the cells (the
+        # climate-chamber temperature of its sources), so the right input is the enclosure air.
         cell_temperature = ambient_temperature + enclosure_rise
         mean_cell_temperature = float(cell_temperature.mean())
         soc_mean = 1.0 - dod_value / 2.0  # time-average SoC of a battery cycling over [1-dod, 1]
+        # The calendar rate is Arrhenius, hence convex in T: the annual mean temperature
+        # understates it (Jensen). Each year is read at its effective temperature
+        # T_eff = a4 / ln(mean exp(a4 / T)), the mean over the hours and the scenarios
+        # (probability-weighted), and the derived life uses the same quantity over the horizon.
+        hour_weights = (
+            scenario_weights.reindex(scenario=cell_temperature.coords["scenario"])
+            .broadcast_like(cell_temperature)
+            .transpose(*cell_temperature.dims)
+        )
+        effective_temperature_by_year = np.array(
+            [
+                arrhenius_effective_temperature_c(
+                    chemistry,
+                    cell_temperature.sel(year=y).values,
+                    hour_weights.sel(year=y).values,
+                )
+                for y in year_coord.values
+            ],
+            dtype=float,
+        )
+        effective_temperature = arrhenius_effective_temperature_c(
+            chemistry, cell_temperature.values, hour_weights.values
+        )
+        cycle_test_duration = battery_degradation_settings["cycle_test_duration_years"]
 
         coeff = cycle_fade_coefficient(
             chemistry=chemistry,
@@ -1995,12 +2014,23 @@ def _initialize_data_legacy(project_name: str, sets: xr.Dataset) -> xr.Dataset:
             usable_soh_budget=budget,
             reference_dod=technical["cycle_life_reference_dod"],
             reference_temperature_degc=technical["cycle_life_reference_temperature_c"],
-            cycle_test_duration_years=battery_degradation_settings.get(
-                "cycle_test_duration_years", None
-            ),
+            cycle_test_duration_years=cycle_test_duration,
             calendar_fade_scale=calendar_scale,
             calendar_mean_soc=soc_mean,
         )
+        # Traceability of the datasheet calibration: the magnitude factor, c at the
+        # datasheet point, and the calendar ageing the rating test itself contained.
+        calibration = cycle_calibration_summary(
+            chemistry,
+            user_cycle_life,
+            usable_soh_budget=budget,
+            reference_dod=technical["cycle_life_reference_dod"],
+            reference_temperature_degc=technical["cycle_life_reference_temperature_c"],
+            cycle_test_duration_years=cycle_test_duration,
+            calendar_fade_scale=calendar_scale,
+            calendar_mean_soc=soc_mean,
+        )
+        battery_degradation_settings.update(calibration)
         cycle_coefficient = xr.DataArray(
             coeff["c"],
             coords=cell_temperature.coords,
@@ -2030,26 +2060,31 @@ def _initialize_data_legacy(project_name: str, sets: xr.Dataset) -> xr.Dataset:
             )
 
         if life_is_derived:
-            efc_per_year, annual_dark_load, weighted_c = _estimate_equivalent_full_cycles_per_year(
+            (
+                efc_per_year,
+                annual_dark_load,
+                c_dark,
+                c_charge,
+            ) = _estimate_equivalent_full_cycles_per_year(
                 load_demand=load_demand,
                 resource_availability=resource_avail,
                 cycle_coefficient=cycle_coefficient,
                 end_of_life_soh=soh_eol,
+                scenario_weights=scenario_weights,
             )
+            # The LP books 0.5 * c on discharge and 0.5 * c on charge, so the a-priori cycle
+            # coefficient weights each half by the hours it happens in.
+            weighted_c = 0.5 * c_dark + 0.5 * c_charge
             assumed_cycle_fade = float(weighted_c * efc_per_year * dod_value)
             derived_life = implied_calendar_life(
                 chemistry,
                 soc_mean,
-                mean_cell_temperature,
+                effective_temperature,
                 cycle_fade_per_year=assumed_cycle_fade,
                 usable_soh_budget=budget,
                 scale=calendar_scale,
             )
-            # Round to nearest whole year, not down: the replacement masks step in integers,
-            # and with the end-of-life floor in place overshooting the budget forces the LP to
-            # oversize rather than go infeasible, while flooring always retires healthy cells
-            # early and over-steepens the capital recovery factor.
-            life_used = float(max(1.0, round(derived_life)))
+            life_used = _round_service_life(derived_life)
             battery_degradation_settings.update(
                 {
                     "calendar_lifetime_mode": "derived",
@@ -2057,7 +2092,8 @@ def _initialize_data_legacy(project_name: str, sets: xr.Dataset) -> xr.Dataset:
                     "calendar_lifetime_years_used": life_used,
                     "assumed_equivalent_full_cycles_per_year": float(efc_per_year),
                     "assumed_cycle_fade_per_year": assumed_cycle_fade,
-                    "discharge_weighted_cycle_fade_coefficient": float(weighted_c),
+                    "dark_hour_weighted_cycle_fade_coefficient": float(c_dark),
+                    "renewable_weighted_cycle_fade_coefficient": float(c_charge),
                     "annual_dark_hour_load_kwh": float(annual_dark_load),
                 }
             )
@@ -2073,21 +2109,25 @@ def _initialize_data_legacy(project_name: str, sets: xr.Dataset) -> xr.Dataset:
                 }
             )
 
-        # The linear-equivalent calendar rate depends on the horizon it is linearised over, so
-        # it is computed against the life actually used. Cumulative loss is then exact at end
-        # of life, at the cost of straightening the sub-linear trajectory inside a cohort.
-        calendar_rate = calendar_rate_per_year(
+        # Calendar fade by cohort age. The age comes from the same replacement schedule the
+        # constraints use (lifecycle.replacement_cycle_age with the life actually used): 0 in a
+        # commissioning or replacement year, +1 each year after, so replacements inside a
+        # step's horizon restart the t**c1 law. Exogenous, so the LP stays linear.
+        cohort_age = _cohort_age(sets, bat_params_ds["battery_calendar_lifetime_years"]).reindex(
+            year=year_coord, inv_step=inv_step_coord
+        )
+        calendar_fade = calendar_fade_by_age(
             chemistry,
             soc_mean,
-            cell_temperature.mean(dim=("period", "scenario")).values,
-            reference_years=life_used,
+            effective_temperature_by_year,
+            cohort_age.values,
             scale=calendar_scale,
         )
-        calendar_rate_da = xr.DataArray(
-            np.clip(calendar_rate, 0.0, None),
-            coords={"year": year_coord},
-            dims=("year",),
-            name="battery_calendar_rate_per_year",
+        calendar_fade_da = xr.DataArray(
+            calendar_fade.T,
+            coords={"year": year_coord, "inv_step": inv_step_coord},
+            dims=("year", "inv_step"),
+            name="battery_calendar_fade_fraction_by_age",
             attrs={
                 "units": "fraction_nameplate_per_year",
                 "chemistry": chemistry,
@@ -2095,39 +2135,46 @@ def _initialize_data_legacy(project_name: str, sets: xr.Dataset) -> xr.Dataset:
             },
         )
 
-        # End-of-life floor feasibility. In the cohort's last year the floor needs
-        #     E_nom * [budget - r_cal*(L-1)] >= c_bar * D * (L-1)
-        # and because calendar fade and the floor BOTH scale with nameplate, the bracket on
-        # the left does not improve by buying more battery: the usual escape hatch is closed,
-        # so the LP is infeasible as soon as r_cal*(L-1) >= budget. Just inside the boundary
-        # the required nameplate grows as 1/[budget - r_cal*(L-1)], i.e. hyperbolically.
-        # A derived life can never reach this, since it solves fade(L) = budget by
-        # construction; this is the validator for a hand-set one.
-        calendar_consumed = float(np.nanmax(calendar_rate)) * max(0.0, life_used - 1.0)
-        budget_fraction = calendar_consumed / budget if budget > 0.0 else float("inf")
+        # End-of-life floor feasibility, with the floor on the END-of-year state. Over a cohort
+        # of L years the floor needs
+        #     E_nom * [budget - calendar fade over the L years] >= cumulative cycle fade
+        # and because calendar fade and the floor BOTH scale with nameplate, the bracket on the
+        # left does not improve by buying more battery: the LP is infeasible as soon as a
+        # cohort's cumulative calendar fade reaches the budget. A derived life can never reach
+        # the bound (it solves calendar(L) + L * f_cyc = budget); this is the validator for a
+        # hand-set one.
+        cumulative_calendar = np.zeros_like(calendar_fade)
+        age_values = cohort_age.values
+        for k in range(calendar_fade.shape[0]):
+            running = 0.0
+            for j in range(calendar_fade.shape[1]):
+                if not np.isfinite(age_values[k, j]) or age_values[k, j] == 0.0:
+                    running = 0.0
+                running += calendar_fade[k, j]
+                cumulative_calendar[k, j] = running
+        try:
+            calendar_only_life = implied_calendar_life(
+                chemistry,
+                soc_mean,
+                effective_temperature,
+                cycle_fade_per_year=0.0,
+                usable_soh_budget=budget,
+                scale=calendar_scale,
+            )
+            max_admissible_life = int(np.ceil(calendar_only_life) - 1)
+        except InputValidationError:
+            max_admissible_life = None
+        budget_fraction = _check_calendar_budget(
+            calendar_fade_over_life=float(np.max(cumulative_calendar)),
+            life_years=life_used,
+            budget=budget,
+            max_admissible_life=max_admissible_life,
+            detail=(
+                f" at a {effective_temperature:.1f} degC effective cell temperature (including a "
+                f"{enclosure_rise:.1f} K enclosure rise)"
+            ),
+        )
         battery_degradation_settings["calendar_fade_budget_fraction"] = float(budget_fraction)
-        if budget_fraction >= 1.0:
-            max_life = 1.0 + budget / float(np.nanmax(calendar_rate))
-            raise InputValidationError(
-                f"Calendar fade alone consumes {100.0 * budget_fraction:.0f} % of the usable "
-                f"SoH budget over a {life_used:g}-year replacement interval at a "
-                f"{mean_cell_temperature:.1f} degC mean cell temperature (including a "
-                f"{enclosure_rise:.1f} K enclosure rise), so the end-of-life floor cannot be "
-                f"met and the model is infeasible. Lower "
-                f"battery.investment.by_step[*].calendar_lifetime_years to at most "
-                f"{max_life:.1f} y, set it to null to derive it from the physics, or reduce "
-                "battery.technical.enclosure_temperature_rise_c / calendar_fade_scale."
-            )
-        if budget_fraction > 0.70:
-            warnings.warn(
-                f"Calendar fade consumes {100.0 * budget_fraction:.0f} % of the usable SoH "
-                f"budget before any cycling, at a {mean_cell_temperature:.1f} degC mean cell "
-                f"temperature. The run stays feasible, but battery sizing becomes "
-                f"hypersensitive to enclosure_temperature_rise_c and calendar_fade_scale -- "
-                "treat them as the headline sensitivity of this study.",
-                UserWarning,
-                stacklevel=2,
-            )
 
         # Calendar ageing is carried explicitly in the state now, so the flat exogenous rate
         # must not also scale the nameplate ceiling: that would remove the same capacity twice.
@@ -2150,13 +2197,14 @@ def _initialize_data_legacy(project_name: str, sets: xr.Dataset) -> xr.Dataset:
 
         data["ambient_temperature"] = ambient_temperature
         data["battery_cycle_fade_coefficient"] = cycle_coefficient
-        data["battery_calendar_rate_per_year"] = calendar_rate_da
+        data["battery_calendar_fade_fraction_by_age"] = calendar_fade_da
         battery_degradation_settings.update(
             {
                 "chemistry": chemistry,
                 "coefficient_source": "semi_empirical",
                 "cycle_life_scaling": float(coeff["cycle_life_scaling"]),
                 "mean_cell_temperature_c": mean_cell_temperature,
+                "effective_calendar_temperature_c": float(effective_temperature),
                 "mean_ambient_temperature_c": float(ambient_temperature.mean()),
                 "enclosure_temperature_rise_c": float(enclosure_rise),
                 "calendar_fade_scale": float(calendar_scale),
@@ -2386,6 +2434,87 @@ def _initialize_data_legacy(project_name: str, sets: xr.Dataset) -> xr.Dataset:
     return data
 
 
+def _round_service_life(derived_life_years: float) -> float:
+    """Round a derived service life to the nearest whole year, ties upward.
+
+    The replacement masks step in whole years. Rounding to nearest rather than down is safe
+    because the end-of-life floor is enforced on the end-of-year state: overshooting the budget
+    by part of a year makes the LP oversize the battery, it cannot make it retire cells below
+    the threshold. Flooring would always scrap healthy cells early and over-steepen the capital
+    recovery factor. Python's round() is avoided because it rounds 8.5 to 8.
+    """
+    return float(max(1, math.floor(float(derived_life_years) + 0.5)))
+
+
+def _check_calendar_budget(
+    *,
+    calendar_fade_over_life: float,
+    life_years: float,
+    budget: float,
+    max_admissible_life: int | None,
+    detail: str = "",
+) -> float:
+    """Return calendar_fade_budget_fraction = Q_cal(L) / B, refusing an infeasible interval.
+
+    ``calendar_fade_over_life`` is the largest calendar fade any cohort accumulates over its
+    replacement interval (the sum of its age-indexed increments). With the end-of-life floor on
+    the end-of-year state the LP is infeasible once it reaches the budget, whatever nameplate
+    is bought. Above 0.70 the run is feasible but the sizing becomes hypersensitive to the
+    enclosure and calendar assumptions.
+    """
+    fraction = calendar_fade_over_life / budget if budget > 0.0 else float("inf")
+    if fraction >= 1.0:
+        bound = (
+            f"at most {max_admissible_life} y"
+            if max_admissible_life is not None and max_admissible_life >= 2
+            else "a value the annual replacement model cannot represent (under 2 y)"
+        )
+        raise InputValidationError(
+            f"Calendar fade alone consumes {100.0 * fraction:.0f} % of the usable SoH budget "
+            f"over a {life_years:g}-year replacement interval{detail}, so the end-of-life floor "
+            "cannot be met whatever nameplate is installed and the model is infeasible. Lower "
+            f"battery.investment.by_step[*].calendar_lifetime_years to {bound}, set it to null "
+            "to derive it from the physics, or reduce "
+            "battery.technical.enclosure_temperature_rise_c / calendar_fade_scale."
+        )
+    if fraction > 0.70:
+        warnings.warn(
+            f"Calendar fade consumes {100.0 * fraction:.0f} % of the usable SoH budget over the "
+            f"replacement interval{detail}. The run stays feasible, but battery sizing becomes "
+            "hypersensitive to enclosure_temperature_rise_c and calendar_fade_scale -- treat "
+            "them as the headline sensitivity of this study.",
+            UserWarning,
+            stacklevel=3,
+        )
+    return float(fraction)
+
+
+def _check_service_life(lifetime_years: np.ndarray) -> None:
+    """Refuse hand-set lives the yearly replacement schedule cannot represent.
+
+    Capital is amortised over the stated life, while a cohort is replaced only at the start of
+    a year: at 2.5 years the two disagree, and at 0 there is no replacement at all. NaN stands
+    for ``null``, a life to be derived.
+    """
+    values = np.asarray(lifetime_years, dtype=float).reshape(-1)
+    values = values[~np.isnan(values)]
+    bad = values[~(np.isfinite(values) & (values >= 1.0) & (values == np.round(values)))]
+    if bad.size:
+        raise InputValidationError(
+            "battery.yaml: battery.investment.by_step[*].calendar_lifetime_years must be a whole "
+            f"number of years, at least 1; got {bad[0]:g}. The battery is replaced at the start "
+            "of a year, so any other lifetime would be amortised over one period and replaced "
+            "after another. With semi-empirical degradation, null derives it from the physics."
+        )
+
+
+def _scenario_mean(da: xr.DataArray, scenario_weights: xr.DataArray) -> xr.DataArray:
+    """Mean over every dimension but ``period``, with scenarios weighted by probability."""
+    if "scenario" in da.dims:
+        da = da.weighted(scenario_weights.sel(scenario=da["scenario"])).mean("scenario")
+    other = [d for d in da.dims if d != "period"]
+    return da.mean(dim=other) if other else da
+
 
 def _estimate_equivalent_full_cycles_per_year(
     *,
@@ -2393,7 +2522,8 @@ def _estimate_equivalent_full_cycles_per_year(
     resource_availability,
     cycle_coefficient,
     end_of_life_soh: float,
-) -> tuple[float, float, float]:
+    scenario_weights: xr.DataArray,
+) -> tuple[float, float, float, float]:
     """
     Estimate how hard the battery will be cycled, before the LP has decided anything.
 
@@ -2411,11 +2541,20 @@ def _estimate_equivalent_full_cycles_per_year(
     the condition a planner actually sizes for; omitting it understates nameplate and so
     overstates cycling by roughly 1/SoH_eol.
 
-    Returns (equivalent full cycles per year, annual dark-hour load, discharge-weighted c).
-    The coefficient is weighted toward the hours discharge actually happens in -- the cool
-    ones -- rather than averaged flat over the year.
+    Returns (equivalent full cycles per year, annual dark-hour load, c_dark, c_charge).
+    The LP books half of ``c`` on discharge and half on charge, so the two halves are weighted
+    toward the hours each happens in, without reference to any battery size:
+
+    * ``c_dark``   -- c weighted by the load in hours without renewable supply (discharge);
+    * ``c_charge`` -- c weighted by the renewable availability profile (the hours PV charges).
+
+    Scenarios count by their probability, as in the effective calendar temperature.
     """
-    availability = resource_availability.sum("resource") if "resource" in resource_availability.dims else resource_availability
+    availability = (
+        resource_availability.sum("resource")
+        if "resource" in resource_availability.dims
+        else resource_availability
+    )
     # Reduce over every dimension the load does not share, so this works for one or many
     # scenarios and for a single representative year or a full horizon.
     dark = availability <= 1e-9
@@ -2425,8 +2564,7 @@ def _estimate_equivalent_full_cycles_per_year(
     aligned_dark, aligned_load = xr.align(dark, load_demand, join="inner")
     dark_load = aligned_load.where(aligned_dark, 0.0)
 
-    reduce_dims = [d for d in dark_load.dims if d != "period"]
-    per_hour = dark_load.mean(dim=reduce_dims) if reduce_dims else dark_load
+    per_hour = _scenario_mean(dark_load, scenario_weights)
     annual_dark_load = float(per_hour.sum())
     if annual_dark_load <= 0.0:
         raise InputValidationError(
@@ -2447,18 +2585,17 @@ def _estimate_equivalent_full_cycles_per_year(
         )
     efc_per_year = annual_dark_load * float(end_of_life_soh) / design_night
 
-    coeff_reduce = [d for d in cycle_coefficient.dims if d != "period"]
-    coeff_per_hour = (
-        cycle_coefficient.mean(dim=coeff_reduce) if coeff_reduce else cycle_coefficient
-    )
-    coeff_aligned, weight_aligned = xr.align(coeff_per_hour, per_hour, join="inner")
-    total_weight = float(weight_aligned.sum())
-    weighted_c = (
-        float((coeff_aligned * weight_aligned).sum()) / total_weight
-        if total_weight > 0.0
-        else float(coeff_aligned.mean())
-    )
-    return efc_per_year, annual_dark_load, weighted_c
+    coeff_per_hour = _scenario_mean(cycle_coefficient, scenario_weights)
+
+    def _weighted(weight_per_hour) -> float:
+        coeff_aligned, weight_aligned = xr.align(coeff_per_hour, weight_per_hour, join="inner")
+        total_weight = float(weight_aligned.sum())
+        if total_weight > 0.0:
+            return float((coeff_aligned * weight_aligned).sum()) / total_weight
+        return float(coeff_aligned.mean())
+
+    charge_per_hour = _scenario_mean(availability, scenario_weights).clip(min=0.0)
+    return efc_per_year, annual_dark_load, _weighted(per_hour), _weighted(charge_per_hour)
 
 
 def initialize_data(project_name: str, sets: xr.Dataset) -> xr.Dataset:

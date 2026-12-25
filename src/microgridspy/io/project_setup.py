@@ -123,6 +123,14 @@ def build_formulation_payload(
             # capacity state, and is multi-year only.
             "degradation_model": {
                 "coefficients_enabled": bool(battery_semiempirical_degradation_enabled),
+                # Duration of the datasheet cycle-life test [years], required by the
+                # semi-empirical mode: the calendar ageing inside the test is removed from the
+                # cycle calibration. Rarely on a datasheet; 2.0 is a reasonable LFP value.
+                **(
+                    {"cycle_test_duration_years": 2.0}
+                    if battery_semiempirical_degradation_enabled
+                    else {}
+                ),
             },
         },
         "generator_model": {

@@ -163,8 +163,8 @@ def _project_specific_optional_inputs(formulation: dict[str, Any], paths) -> dic
     if _degradation_active(formulation):
         files["ambient_temperature.csv"] = (
             "Hourly ambient/environment temperature (degC), one column per scenario/year. "
-            "Required when battery degradation (cycle fade) is active; drives the semi-empirical "
-            "alpha (calendar) and beta (cycle) coefficients."
+            "Required when semi-empirical battery degradation is active; drives the cycle "
+            "coefficient c(T) and the calendar fade by age."
         )
 
     for entry in battery_cfg.get("curve_entries", []):
@@ -770,14 +770,15 @@ def _degradation_active(formulation: dict[str, Any]) -> bool:
     return bool(degradation_model.get("coefficients_enabled", False))
 
 
-def _render_degradation_coefficient_curves(formulation: dict[str, Any], paths) -> None:
+def _render_degradation_coefficient_curves(
+    formulation: dict[str, Any], paths, ds: xr.Dataset
+) -> None:
     """
-    Preview the two coefficient curves the semi-empirical degradation mode consumes:
-    the marginal cycle-fade cost c(T) per kWh discharged, and the linear-equivalent
-    calendar rate r_cal(T) per kWh of nameplate per year.
-
-    Both are plotted against CELL temperature, which is what the model evaluates them at --
-    outdoor air plus the enclosure rise, not outdoor air. Rendered only in that mode.
+    Preview the two coefficient fields the semi-empirical degradation mode consumes:
+    the marginal cycle-fade cost c(T) per kWh discharged, against the enclosure-air
+    temperature, and the annual calendar fade of one cohort by age over the service life the
+    loader derived, at the project's Arrhenius-effective temperature. Rendered only in that
+    mode.
     """
     if not _degradation_active(formulation):
         return
@@ -809,6 +810,12 @@ def _render_degradation_coefficient_curves(formulation: dict[str, Any], paths) -
     enclosure_rise = _safe_yaml_float(technical.get("enclosure_temperature_rise_c", None), 10.0)
     calendar_scale = _safe_yaml_float(technical.get("calendar_fade_scale", None), 1.0)
     budget = max(1e-9, 1.0 - float(end_of_life_soh))
+    resolved = (((ds.attrs or {}).get("settings", {}) or {}).get("battery_model", {}) or {}).get(
+        "degradation_model", {}
+    ) or {}
+    service_life = resolved.get("calendar_lifetime_years_used", None)
+    effective_temperature = resolved.get("effective_calendar_temperature_c", None)
+    test_duration = resolved.get("cycle_test_duration_years", None)
 
     st.subheader("Battery Degradation Coefficients")
     st.caption(
@@ -824,11 +831,20 @@ def _render_degradation_coefficient_curves(formulation: dict[str, Any], paths) -
             "to battery.yaml to enable the semi-empirical degradation curves."
         )
         return
+    if service_life is None or effective_temperature is None or test_duration is None:
+        st.warning(
+            "The loaded dataset carries no resolved semi-empirical degradation settings "
+            "(service life, effective temperature, test duration); cannot preview the curves."
+        )
+        return
     try:
         chemistry = normalize_chemistry(raw_chemistry)
         preview = coefficient_curve_preview(
             chemistry=chemistry,
             depth_of_discharge=dod,
+            cycle_test_duration_years=float(test_duration),
+            service_life_years=int(round(float(service_life))),
+            calendar_temperature_degc=float(effective_temperature),
             user_cycle_life=(float(user_cycle_life) if user_cycle_life not in (None, "") else None),
             usable_soh_budget=budget,
             reference_dod=reference_dod,
@@ -839,12 +855,17 @@ def _render_degradation_coefficient_curves(formulation: dict[str, Any], paths) -
         st.error(str(exc))
         return
 
-    reference_years = float(preview["calendar_reference_years"])
+    life = int(preview["service_life_years"])
     curve_df = pd.DataFrame(
         {
             "Cell temperature [degC]": preview["temperature_degc"],
             "c (cycle) [1/kWh discharged]": preview["cycle_fade_coefficient"],
-            "r_cal (calendar) [1/yr]": preview["calendar_rate_per_year"],
+        }
+    )
+    age_df = pd.DataFrame(
+        {
+            "Cohort age [y]": preview["age_years"],
+            "r_cal (calendar) [1/yr]": preview["calendar_fade_by_age"],
         }
     )
 
@@ -859,11 +880,15 @@ def _render_degradation_coefficient_curves(formulation: dict[str, Any], paths) -
             y_label="c [fraction of nameplate / kWh discharged]",
         )
         _render_curve_plot(
-            curve_df,
-            x="Cell temperature [degC]",
+            age_df,
+            x="Cohort age [y]",
             y_columns=["r_cal (calendar) [1/yr]"],
-            title=f"Calendar rate r_cal(T) - {chemistry}, mean SoC={preview['calendar_mean_soc']:.2f}",
-            x_label="Cell temperature [degC]",
+            title=(
+                f"Calendar fade by age - {chemistry}, L={life} y, "
+                f"T_eff={preview['calendar_temperature_degc']:.1f} degC, "
+                f"mean SoC={preview['calendar_mean_soc']:.2f}"
+            ),
+            x_label="Cohort age [y] (0 = commissioning year)",
             y_label="r_cal [fraction of nameplate / yr]",
         )
     with c2:
@@ -875,10 +900,12 @@ def _render_degradation_coefficient_curves(formulation: dict[str, Any], paths) -
             f"Cycle magnitude pinned at DoD {reference_dod:.2f} / "
             f"{reference_temperature:.0f} degC to "
             f"{user_cycle_life if user_cycle_life not in (None, '') else 'unset (raw fitted shape)'}"
-            " cycles. The calendar law is sub-linear in time, so the rate shown is linearised "
-            f"over {reference_years:.0f} years; the model uses the service life instead."
+            f" cycles, net of {float(test_duration):g} y of calendar ageing inside the rating "
+            "test. The calendar law grows as t^0.48, so the annual fade falls with age; its sum "
+            f"over the {life}-year service life is the calendar fade at retirement."
         )
         st.caption(f"Calendar sources - {CALENDAR_FADE_SOURCES}")
+        st.dataframe(age_df, width="stretch", hide_index=True)
         st.dataframe(curve_df, width="stretch", hide_index=True)
 
 
@@ -1643,7 +1670,7 @@ def render_page() -> None:
 
         _render_dataset_section(ds, loader_mode, paths)
         _render_curve_diagnostics(formulation, paths)
-        _render_degradation_coefficient_curves(formulation, paths)
+        _render_degradation_coefficient_curves(formulation, paths, ds)
         _render_grid_controls(project_name, formulation, ds, paths)
 
     if ds is not None:

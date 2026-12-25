@@ -207,11 +207,13 @@ def initialize_vars(sets: xr.Dataset, data: xr.Dataset, model: lp.Model) -> dict
             # 60 at Y = 20, one scenario, one step.
             ysk_dims = ("year", "scenario", "inv_step")
             ysk_coords = {"year": year, "scenario": scenario, "inv_step": inv_step}
-            # Capacity lost to throughput this year [kWh]: sum_t c(T_t) * DC discharge.
+            # Capacity lost to throughput this year [kWh]:
+            # sum_t 0.5 * c(T_t) * (DC charge + DC discharge).
             vars["battery_cycle_fade"] = model.add_variables(
                 lower=0.0, dims=ysk_dims, coords=ysk_coords, name="battery_cycle_fade"
             )
-            # Capacity lost to time this year [kWh]: r_cal,y * installed nameplate.
+            # Capacity lost to time this year [kWh]: r_cal(y, k) * installed nameplate, with
+            # r_cal the calendar fade of the cohort at its age.
             vars["battery_calendar_fade"] = model.add_variables(
                 lower=0.0, dims=ysk_dims, coords=ysk_coords, name="battery_calendar_fade"
             )

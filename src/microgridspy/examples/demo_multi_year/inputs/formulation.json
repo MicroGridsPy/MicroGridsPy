@@ -37,8 +37,7 @@
   "battery_model": {
     "loss_model": "constant_efficiency",
     "degradation_model": {
-      "cycle_fade_enabled": false,
-      "n_soc_bands": 5
+      "coefficients_enabled": false
     }
   },
   "generator_model": {

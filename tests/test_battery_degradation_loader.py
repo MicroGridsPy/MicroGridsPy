@@ -20,6 +20,9 @@ from microgridspy.data_pipeline.battery_degradation_coefficients import (
 from microgridspy.errors import InputValidationError
 
 AMBIENT_C = 25.0  # the template writes a flat 25 degC series
+# Share of the budget B = 0.2 left to the cycle channel once the calendar ageing of a two-year
+# rating test at 25 degC (3.508 % of nameplate) is removed.
+PIN = (0.2 - 0.03508) / 0.2
 
 
 def _settings(**overrides):
@@ -90,6 +93,7 @@ def _formulation(coefficients_enabled=True, loss_model="convex_loss_epigraph", *
                 "coefficients_enabled": coefficients_enabled,
                 "end_of_life_soh": 0.8,
                 "cycle_lifetime_to_eol_cycles": 6000,
+                "cycle_test_duration_years": 2.0,
                 **degradation,
             },
         },
@@ -169,11 +173,16 @@ def test_loader_attaches_the_two_coefficient_fields(tmp_path, monkeypatch) -> No
     _, _, ds = _build(tmp_path, monkeypatch)
 
     assert set(ds["battery_cycle_fade_coefficient"].dims) == {"year", "period", "scenario"}
-    assert set(ds["battery_calendar_rate_per_year"].dims) == {"year"}
+    assert ds["battery_calendar_fade_fraction_by_age"].dims == ("year", "inv_step")
     assert float(ds["battery_cycle_fade_coefficient"].min()) > 0.0
-    assert float(ds["battery_calendar_rate_per_year"].min()) > 0.0
-    # The pre-audit fields must be gone, not merely unused.
-    for gone in ("battery_alpha_calendar", "battery_beta_cycle", "battery_ck_bands"):
+    assert float(ds["battery_calendar_fade_fraction_by_age"].min()) > 0.0
+    # The superseded fields must be gone, not merely unused.
+    for gone in (
+        "battery_alpha_calendar",
+        "battery_beta_cycle",
+        "battery_ck_bands",
+        "battery_calendar_rate_per_year",
+    ):
         assert gone not in ds.data_vars
 
     degradation = _degradation(ds)
@@ -191,16 +200,24 @@ def test_cycle_coefficient_is_evaluated_at_cell_not_ambient_temperature(
     coefficients, and the hotter one must be worse. This is the check that would catch the
     rise being read but never applied.
     """
-    _, _, cool = _build(tmp_path / "cool", monkeypatch, technical={"enclosure_temperature_rise_c": 0.0})
-    _, _, hot = _build(tmp_path / "hot", monkeypatch, technical={"enclosure_temperature_rise_c": 20.0})
+    _, _, cool = _build(
+        tmp_path / "cool", monkeypatch, technical={"enclosure_temperature_rise_c": 0.0}
+    )
+    _, _, hot = _build(
+        tmp_path / "hot", monkeypatch, technical={"enclosure_temperature_rise_c": 20.0}
+    )
 
     assert float(hot["battery_cycle_fade_coefficient"].mean()) > float(
         cool["battery_cycle_fade_coefficient"].mean()
     )
-    assert float(hot["battery_calendar_rate_per_year"].mean()) > float(
-        cool["battery_calendar_rate_per_year"].mean()
+    assert float(hot["battery_calendar_fade_fraction_by_age"].mean()) > float(
+        cool["battery_calendar_fade_fraction_by_age"].mean()
     )
     assert _degradation(cool)["mean_cell_temperature_c"] == pytest.approx(AMBIENT_C, abs=0.5)
+    # a flat series has an Arrhenius-effective temperature equal to its mean
+    assert _degradation(hot)["effective_calendar_temperature_c"] == pytest.approx(
+        _degradation(hot)["mean_cell_temperature_c"], abs=1e-9
+    )
     assert _degradation(hot)["mean_cell_temperature_c"] == pytest.approx(AMBIENT_C + 20.0, abs=0.5)
     assert _degradation(hot)["mean_ambient_temperature_c"] == pytest.approx(AMBIENT_C, abs=0.5)
     # Hotter cells die sooner.
@@ -211,10 +228,10 @@ def test_cycle_coefficient_is_evaluated_at_cell_not_ambient_temperature(
 
 
 def test_cycle_magnitude_is_pinned_to_the_datasheet(tmp_path, monkeypatch) -> None:
-    """At the reference depth and temperature the coefficient is B/(N*dod) exactly, so the
-    scaling the loader reports is the one the coefficient module computed."""
+    """At the reference depth and temperature the coefficient is (B - Q_test)/(N*dod)
+    exactly, so the scaling the loader reports is the one the coefficient module computed."""
     _, _, ds = _build(tmp_path, monkeypatch)
-    assert _degradation(ds)["cycle_life_scaling"] == pytest.approx(1.22865, rel=1e-3)
+    assert _degradation(ds)["cycle_life_scaling"] == pytest.approx(1.58991 * PIN, rel=5e-3)
     assert _degradation(ds)["cycle_life_reference_dod"] == pytest.approx(0.8)
     assert _degradation(ds)["cycle_life_reference_temperature_c"] == pytest.approx(25.0)
 
@@ -242,8 +259,10 @@ def test_service_life_is_derived_and_rounded_to_nearest(tmp_path, monkeypatch) -
     for key in (
         "assumed_equivalent_full_cycles_per_year",
         "assumed_cycle_fade_per_year",
-        "discharge_weighted_cycle_fade_coefficient",
+        "dark_hour_weighted_cycle_fade_coefficient",
+        "renewable_weighted_cycle_fade_coefficient",
         "mean_cell_temperature_c",
+        "effective_calendar_temperature_c",
         "calendar_fade_budget_fraction",
     ):
         assert key in degradation and np.isfinite(float(degradation[key]))
@@ -268,14 +287,32 @@ def test_a_hand_set_life_is_honoured(tmp_path, monkeypatch) -> None:
     assert "calendar_lifetime_years_derived" not in degradation
 
 
-def test_calendar_rate_tracks_the_life_it_is_linearised_over(tmp_path, monkeypatch) -> None:
-    """The law is sub-linear in time, so a shorter interval implies a higher average rate.
-    Getting this wrong would make cumulative fade at end of life inconsistent."""
+def test_calendar_fade_follows_the_cohort_age(tmp_path, monkeypatch) -> None:
+    """The law is sub-linear in time, so the annual fade falls with the cohort's age, does
+    not depend on the service life it will be retired at, and restarts at a replacement."""
+    from microgridspy.data_pipeline.battery_degradation_coefficients import calendar_fade_by_age
+
     _, _, short = _build(tmp_path / "short", monkeypatch, life=5)
     _, _, long = _build(tmp_path / "long", monkeypatch, life=15)
-    assert float(short["battery_calendar_rate_per_year"].mean()) > float(
-        long["battery_calendar_rate_per_year"].mean()
+    _, _, replaced = _build(tmp_path / "replaced", monkeypatch, life=2)
+    r_short = short["battery_calendar_fade_fraction_by_age"].values[:, 0]
+    r_long = long["battery_calendar_fade_fraction_by_age"].values[:, 0]
+    r_replaced = replaced["battery_calendar_fade_fraction_by_age"].values[:, 0]
+    assert np.all(np.diff(r_short) < 0.0)
+    assert r_short == pytest.approx(r_long, rel=1e-12)
+    # life 2 over a 3-year horizon: ages 0, 1, 0
+    assert r_replaced[2] == pytest.approx(r_replaced[0], rel=1e-12)
+    assert r_replaced[:2] == pytest.approx(r_short[:2], rel=1e-12)
+    # and the field is the coefficient-module law at the effective temperature
+    d = _degradation(short)
+    expected = calendar_fade_by_age(
+        "LFP",
+        d["calendar_mean_soc"],
+        np.full(3, d["effective_calendar_temperature_c"]),
+        np.arange(3.0),
+        scale=d["calendar_fade_scale"],
     )
+    assert r_short == pytest.approx(expected, rel=1e-12)
 
 
 # ===========================================================================
@@ -312,11 +349,13 @@ def test_an_over_long_hand_set_life_is_refused_with_a_bound(tmp_path, monkeypatc
 
 
 def test_the_warning_band_fires_without_failing(tmp_path, monkeypatch) -> None:
+    # With the floor on the end-of-year state the fraction is Q_cal(L) / B; at this hot,
+    # pessimistic site 7 years is now infeasible (112 %) and the guard suggests at most 5.
     with pytest.warns(UserWarning, match="hypersensitive"):
         _, _, ds = _build(
             tmp_path,
             monkeypatch,
-            life=7,
+            life=5,
             technical={"enclosure_temperature_rise_c": 15.0, "calendar_fade_scale": 2.0},
         )
     degradation = _degradation(ds)
@@ -386,14 +425,12 @@ def test_linear_fade_mode_attaches_no_coefficients(tmp_path, monkeypatch) -> Non
             battery_semiempirical_degradation_enabled=False,
             battery_loss_model="constant_efficiency",
         ),
-        formulation=_formulation(
-            coefficients_enabled=False, loss_model="constant_efficiency"
-        ),
+        formulation=_formulation(coefficients_enabled=False, loss_model="constant_efficiency"),
         life=8,
     )
     for absent in (
         "battery_cycle_fade_coefficient",
-        "battery_calendar_rate_per_year",
+        "battery_calendar_fade_fraction_by_age",
         "ambient_temperature",
     ):
         assert absent not in ds.data_vars
@@ -473,10 +510,92 @@ def test_ambient_temperature_loader_missing_file(tmp_path) -> None:
 
 
 def test_preview_returns_both_curves() -> None:
-    preview = coefficient_curve_preview(chemistry="LFP", depth_of_discharge=0.8, n_points=21)
+    from microgridspy.data_pipeline.battery_degradation_coefficients import calendar_fade_fraction
+
+    preview = coefficient_curve_preview(
+        chemistry="LFP",
+        depth_of_discharge=0.8,
+        cycle_test_duration_years=2.0,
+        service_life_years=8,
+        calendar_temperature_degc=35.0,
+        n_points=21,
+    )
     assert preview["temperature_degc"].shape == (21,)
     assert preview["cycle_fade_coefficient"].shape == (21,)
-    assert preview["calendar_rate_per_year"].shape == (21,)
     assert np.all(np.diff(preview["cycle_fade_coefficient"]) > 0.0)
-    assert np.all(np.diff(preview["calendar_rate_per_year"]) > 0.0)
+    # the calendar age profile over the service life: decreasing, summing to Q_cal(T, L)
+    assert preview["calendar_fade_by_age"].shape == (8,)
+    assert np.all(np.diff(preview["calendar_fade_by_age"]) < 0.0)
+    assert preview["calendar_fade_by_age"].sum() == pytest.approx(
+        float(calendar_fade_fraction("LFP", 0.6, np.array([35.0]), 8.0)[0]), rel=1e-12
+    )
     assert preview["calendar_mean_soc"] == pytest.approx(0.6)
+
+
+def test_t1_23_test_duration_reaches_the_traceability_fields(tmp_path, monkeypatch) -> None:
+    """T1.23: formulation.json -> settings.battery_model.degradation_model, with the values.
+
+    With tau = 2.0 at 25 degC and SoC 0.6 the test's own calendar ageing is 3.51 % of
+    nameplate, so the cycle coefficient at the datasheet point is (0.2 - 0.0351) / 0.2 = 0.825
+    of the uncorrected B / (N dod). The duration is required: a project without it is refused.
+    """
+    _, _, with_tau = _build(tmp_path / "tau", monkeypatch)
+    d = _degradation(with_tau)
+
+    assert d["cycle_test_duration_years"] == pytest.approx(2.0)
+    assert d["test_time_calendar_fade"] == pytest.approx(0.03508, abs=5e-5)
+    assert d["c_at_tref"] == pytest.approx(3.4359e-5, abs=1e-8)
+    assert 6000 * 0.8 * d["c_at_tref"] + d["test_time_calendar_fade"] == pytest.approx(
+        0.2, abs=1e-9
+    )
+    assert d["c_at_tref"] / (0.2 / (6000 * 0.8)) == pytest.approx(0.8246, abs=5e-4)
+    with pytest.raises(InputValidationError, match="cycle_test_duration_years"):
+        _build(
+            tmp_path / "null", monkeypatch, formulation=_formulation(cycle_test_duration_years=None)
+        )
+
+
+# ===========================================================================
+# Guards and rounding with the end-of-year floor (T4.13-T4.15)
+# ===========================================================================
+
+
+def test_t4_13_infeasible_interval_is_refused_with_the_largest_admissible_life() -> None:
+    """T4.13: calendar fade alone over L years reaches B, so the end-of-year floor cannot hold
+    whatever nameplate is bought; the message names the longest interval that would."""
+    from microgridspy.multi_year_model.data import _check_calendar_budget
+
+    with pytest.raises(InputValidationError) as exc:
+        _check_calendar_budget(
+            calendar_fade_over_life=0.24, life_years=8.0, budget=0.2, max_admissible_life=6
+        )
+    message = str(exc.value)
+    assert "at most 6" in message
+    assert "end-of-life floor" in message
+
+
+def test_t4_14_warning_band_uses_the_fade_over_the_whole_life() -> None:
+    """T4.14: the fraction is Q_cal(L) / B (whole life, not L - 1): 0.75 warns, 0.65 does not."""
+    import warnings
+
+    from microgridspy.multi_year_model.data import _check_calendar_budget
+
+    with pytest.warns(UserWarning, match="hypersensitive"):
+        fraction = _check_calendar_budget(
+            calendar_fade_over_life=0.75 * 0.2, life_years=8.0, budget=0.2, max_admissible_life=10
+        )
+    assert fraction == pytest.approx(0.75)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        fraction = _check_calendar_budget(
+            calendar_fade_over_life=0.65 * 0.2, life_years=8.0, budget=0.2, max_admissible_life=10
+        )
+    assert fraction == pytest.approx(0.65)
+
+
+@pytest.mark.parametrize(("derived", "used"), [(7.56, 8.0), (8.42, 8.0), (8.57, 9.0), (8.5, 9.0)])
+def test_t4_15_derived_life_rounds_half_up(derived: float, used: float) -> None:
+    """T4.15: nearest whole year, ties upward. Python's round() would send 8.5 to 8."""
+    from microgridspy.multi_year_model.data import _round_service_life
+
+    assert _round_service_life(derived) == used

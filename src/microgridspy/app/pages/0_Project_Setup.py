@@ -265,7 +265,9 @@ def write_formulation_file(*, project_name: str, project_description: str, cfg: 
     # Cycle fade is supported in both formulations (dynamic: capacity state;
     # typical-year: binding-life CAPEX amortisation).
     degradation_supported = cfg.formulation in (MULTI_YEAR, TYPICAL_YEAR)
-    battery_semiempirical_active = _battery_semiempirical_active(cfg) if degradation_supported else False
+    battery_semiempirical_active = (
+        _battery_semiempirical_active(cfg) if degradation_supported else False
+    )
     payload = build_formulation_payload(
         project_name=project_name,
         description=project_description,
@@ -1170,9 +1172,7 @@ def render_system_section() -> tuple[
                             max_value=0.99,
                             step=0.01,
                             format="%.2f",
-                            value=float(
-                                st.session_state.get(K["battery_end_of_life_soh"], 0.8)
-                            ),
+                            value=float(st.session_state.get(K["battery_end_of_life_soh"], 0.8)),
                             help=(
                                 "The health the rated cycle life refers to, and the hard floor "
                                 "the capacity state may not cross. Keep it at or above 0.8: the "
@@ -1239,11 +1239,12 @@ def render_system_section() -> tuple[
                                 )
                             ),
                             help=(
-                                "Outdoor air to enclosure air. 0 K actively cooled; "
-                                "5-10 K ventilated, shaded room; 15-20 K sealed metal container "
-                                "in full sun. This is the single most influential input in the "
-                                "module and a design assumption, not a measurement -- run it as "
-                                "a sensitivity."
+                                "Total difference between the air around the battery and the "
+                                "outdoor air. It includes solar gains, ventilation and the heat "
+                                "the battery releases into the enclosure. It is not tied to a "
+                                "type of building: use a measured or simulated value if you have "
+                                "one, otherwise keep 10 K and run 0-20 K as a sensitivity. It is "
+                                "the most influential input in the module."
                             ),
                             key="gp_battery_enclosure_temperature_rise_c_input",
                         )
@@ -1269,9 +1270,7 @@ def render_system_section() -> tuple[
                             key="gp_battery_calendar_fade_scale_input",
                         )
                     )
-                    st.session_state[K["battery_calendar_fade_scale"]] = (
-                        battery_calendar_fade_scale
-                    )
+                    st.session_state[K["battery_calendar_fade_scale"]] = battery_calendar_fade_scale
 
                 st.caption(
                     "Needs `ambient_temperature.csv` in inputs/. Leave "

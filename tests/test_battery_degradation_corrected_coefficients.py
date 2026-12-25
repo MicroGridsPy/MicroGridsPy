@@ -1,11 +1,9 @@
-"""Phase A acceptance tests for the corrected battery-degradation coefficient layer.
+"""Acceptance tests for the battery-degradation coefficient layer.
 
-Tiers 1-3 of BATTERY_DEGRADATION_PORT_PLAN.md, restricted to what the coefficient
-module can answer on its own (no solver, no data pipeline).
+Restricted to what the coefficient module can answer on its own (no solver, no data pipeline).
 
 Every expected number here is either a closed form, a value from the corrected
-coefficient table in Appendix C of battery_degradation_report_v2.tex, or a published
-measurement. None is copied from the implementation.
+coefficient table of the offline electro-thermal model, or a published measurement. None is copied from the implementation.
 """
 
 from __future__ import annotations
@@ -23,8 +21,9 @@ from microgridspy.data_pipeline.battery_degradation_coefficients import (
     DEFAULT_CYCLE_LIFE_REFERENCE_DOD,
     DEFAULT_CYCLE_LIFE_REFERENCE_TEMPERATURE_C,
     InputValidationError,
+    calendar_fade_by_age,
     calendar_fade_fraction,
-    calendar_rate_per_year,
+    cycle_calibration_summary,
     cycle_fade_coefficient,
     cycle_life_scaling,
     implied_calendar_life,
@@ -38,6 +37,11 @@ N_RATED = 6000.0
 DOD_REF = 0.8
 T_REF = 25.0
 SOC_MEAN = 0.6  # = 1 - dod/2 at dod = 0.8
+TAU = 2.0  # datasheet cycle-test duration [y], a required input (template value)
+# Calendar ageing inside the rating test, and the share of B left to pin cycling to. With the
+# test duration required, every cycle coefficient is the no-correction one times PIN.
+Q_TEST = float(calendar_fade_fraction("LFP", SOC_MEAN, np.array([T_REF]), TAU)[0])
+PIN = (B - Q_TEST) / B
 
 # Gas constant used to turn the Arrhenius coefficient into an activation energy.
 R_GAS = 8.314462618
@@ -52,6 +56,8 @@ def c_of(
     **kwargs,
 ) -> np.ndarray:
     """Marginal cycle-fade coefficient at the given temperature(s)."""
+    kwargs.setdefault("cycle_test_duration_years", TAU)
+    kwargs.setdefault("calendar_mean_soc", SOC_MEAN)
     return cycle_fade_coefficient(
         chemistry=chemistry,
         depth_of_discharge=dod,
@@ -66,7 +72,9 @@ def c_of(
 
 def psi_of(dod: float, temperature_degc: float = T_REF, *, chemistry: str = "LFP") -> float:
     """Per-cycle fade Psi(D, T) = c(D, T) * D, on the raw fitted shape (no re-pinning)."""
-    return float(c_of(temperature_degc, chemistry=chemistry, dod=dod, user_cycle_life=None)[0]) * dod
+    return (
+        float(c_of(temperature_degc, chemistry=chemistry, dod=dod, user_cycle_life=None)[0]) * dod
+    )
 
 
 # ===========================================================================
@@ -75,21 +83,22 @@ def psi_of(dod: float, temperature_degc: float = T_REF, *, chemistry: str = "LFP
 
 
 def test_t1_1_cycle_coefficient_at_the_datasheet_point_is_exact() -> None:
-    """T1.1: c(dod_ref, T_ref) == B / (N_rated * dod_ref), exactly.
+    """T1.1: c(dod_ref, T_ref) == (B - Q_test) / (N_rated * dod_ref), exactly.
 
-    This single assertion is the whole of report Defect 7. The pre-audit code gave
-    3.391e-5 here against the 4.1667e-5 its own datasheet inputs imply.
+    This pins the anchoring to the datasheet (the pre-audit code gave 3.391e-5
+    against the 4.1667e-5 = B / (N dod) its own datasheet inputs imply), net of the calendar
+    ageing inside the rating test.
     """
-    expected = B / (N_RATED * DOD_REF)
-    assert expected == pytest.approx(4.1666667e-5, rel=1e-9)
+    expected = (B - Q_TEST) / (N_RATED * DOD_REF)
+    assert B / (N_RATED * DOD_REF) == pytest.approx(4.1666667e-5, rel=1e-9)
     assert float(c_of(T_REF)[0]) == pytest.approx(expected, rel=1e-12)
 
 
 @pytest.mark.parametrize("n_rated", [3000.0, 6000.0, 10000.0])
 def test_t1_2_delivered_cycle_life_equals_the_rating(n_rated: float) -> None:
-    """T1.2: N_rated cycles at (dod_ref, T_ref) consume exactly the budget B."""
+    """T1.2: N_rated cycles at (dod_ref, T_ref) consume exactly B less the test-time calendar."""
     psi = float(c_of(T_REF, user_cycle_life=n_rated)[0]) * DOD_REF
-    assert B / psi == pytest.approx(n_rated, rel=1e-9)
+    assert (B - Q_TEST) / psi == pytest.approx(n_rated, rel=1e-9)
 
 
 @pytest.mark.parametrize("soh_eol", [0.70, 0.80, 0.85])
@@ -104,17 +113,18 @@ def test_t1_3_budget_flows_into_the_calibration(soh_eol: float) -> None:
         usable_soh_budget=budget,
         reference_dod=DOD_REF,
         reference_temperature_degc=T_REF,
+        cycle_test_duration_years=TAU,
+        calendar_mean_soc=SOC_MEAN,
     )
     psi = float(res["c"][0]) * DOD_REF
-    assert B / psi * (budget / B) == pytest.approx(N_RATED, rel=1e-9)
-    assert budget / psi == pytest.approx(N_RATED, rel=1e-9)
+    assert (budget - Q_TEST) / psi == pytest.approx(N_RATED, rel=1e-9)
 
 
 def test_t1_4_calendar_anchor_is_reproduced() -> None:
     """T1.4: 10 y at 6 degC and 50 % SoC loses exactly 3 %.
 
     The measured anchor is 96-98 % retention (J. Power Sources 2025, S0378775325016155);
-    the model is pinned to the 97 % midpoint. Report Defect 9.
+    the model is pinned to the 97 % midpoint.
     """
     got = float(calendar_fade_fraction("LFP", 0.5, np.array([6.0]), 10.0)[0])
     assert got == pytest.approx(0.03, rel=1e-9)
@@ -129,14 +139,20 @@ def test_t1_5_unanchored_fit_reproduces_the_published_figure() -> None:
     assert raw == pytest.approx(0.07, abs=0.002)
 
 
-def test_t1_6_calendar_rate_matches_the_corrected_table() -> None:
-    """T1.6: r_cal(25 degC) at L = 7 and L = 20, against report Appendix C."""
-    assert float(calendar_rate_per_year("LFP", SOC_MEAN, np.array([T_REF]), reference_years=7.0)[0]) == pytest.approx(
-        9.14275e-3, rel=1e-5
+def _fade_over_life(soc: float, temperature: float, years: int, scale: float = 1.0) -> float:
+    """Calendar fade of one cohort over ``years`` at constant temperature (sum by age)."""
+    return float(
+        calendar_fade_by_age(
+            "LFP", soc, np.full(years, temperature), np.arange(years, dtype=float), scale=scale
+        ).sum()
     )
-    assert float(calendar_rate_per_year("LFP", SOC_MEAN, np.array([T_REF]), reference_years=20.0)[0]) == pytest.approx(
-        5.29654e-3, rel=1e-5
-    )
+
+
+def test_t1_6_calendar_fade_over_life_matches_the_corrected_table() -> None:
+    """T1.6: calendar fade over L = 7 and L = 20 at 25 degC, against the offline model
+    (tabulated there as the mean annual rate Q_cal(L) / L)."""
+    assert _fade_over_life(SOC_MEAN, T_REF, 7) / 7.0 == pytest.approx(9.14275e-3, rel=1e-5)
+    assert _fade_over_life(SOC_MEAN, T_REF, 20) / 20.0 == pytest.approx(5.29654e-3, rel=1e-5)
 
 
 def test_t1_7_anchor_scale_is_applied_once() -> None:
@@ -151,10 +167,9 @@ def test_t1_8_calendar_soc_is_continuous_in_depth_of_discharge() -> None:
 
     The pre-audit code selected a storage SoC band by a threshold at dod >= 0.75, which
     jumped calendar fade 30 % between 0.74 and 0.76. SoC_mean = 1 - dod/2 is continuous.
-    Report Defect 4.
     """
-    lo = float(calendar_rate_per_year("LFP", 1.0 - 0.74 / 2, np.array([T_REF]), reference_years=7.0)[0])
-    hi = float(calendar_rate_per_year("LFP", 1.0 - 0.76 / 2, np.array([T_REF]), reference_years=7.0)[0])
+    lo = _fade_over_life(1.0 - 0.74 / 2, T_REF, 7)
+    hi = _fade_over_life(1.0 - 0.76 / 2, T_REF, 7)
     assert abs(hi / lo - 1.0) < 0.02
 
 
@@ -201,9 +216,10 @@ def test_t1_12_depth_effect_is_small(chemistry: str, expected: float) -> None:
 
 
 def test_t1_13_cycle_channel_temperature_span() -> None:
-    """T1.13: c(45)/c(10) = 4.28, the shape property the pre-audit code already had right."""
+    """T1.13: c(45)/c(10) = 4.00 with the cycle law read at the air temperature;
+    4.28 when self-heating was folded in a second time."""
     ratio = float(c_of(45.0)[0]) / float(c_of(10.0)[0])
-    assert ratio == pytest.approx(4.279, rel=5e-3)
+    assert ratio == pytest.approx(4.0016, rel=5e-3)
 
 
 def test_t1_14a_total_fade_within_one_year_is_a_hard_error() -> None:
@@ -214,9 +230,7 @@ def test_t1_14a_total_fade_within_one_year_is_a_hard_error() -> None:
     and the degradation state silently switches itself off.
     """
     with pytest.raises(InputValidationError) as exc:
-        implied_calendar_life(
-            "LFP", SOC_MEAN, 25.0, cycle_fade_per_year=0.25, usable_soh_budget=B
-        )
+        implied_calendar_life("LFP", SOC_MEAN, 25.0, cycle_fade_per_year=0.25, usable_soh_budget=B)
     message = str(exc.value)
     assert "enclosure_temperature_rise_c" in message
     assert "calendar_fade_scale" in message
@@ -249,14 +263,16 @@ def test_t1_15b_implied_life_solves_its_own_equation() -> None:
     life = implied_calendar_life(
         "LFP", SOC_MEAN, 35.0, cycle_fade_per_year=0.01427, usable_soh_budget=B
     )
-    total = float(calendar_fade_fraction("LFP", SOC_MEAN, np.array([35.0]), life)[0]) + life * 0.01427
+    total = (
+        float(calendar_fade_fraction("LFP", SOC_MEAN, np.array([35.0]), life)[0]) + life * 0.01427
+    )
     assert total == pytest.approx(B, rel=1e-6)
     # The reference cluster of the formulation document: 35 degC cell, 1.427 %/yr cycle fade.
     assert life == pytest.approx(7.3178, rel=5e-3)
 
 
 def test_t1_17_nmc_outside_the_fitted_window_is_refused() -> None:
-    """T1.17: report Defect 6 made loud.
+    """T1.17: the NMC cubic misfit made loud.
 
     The NMC cubic turns negative below 10 degC and the implementation clips it at zero,
     so an NMC battery at a cool site silently gets zero cycle fade. Refuse instead.
@@ -266,7 +282,7 @@ def test_t1_17_nmc_outside_the_fitted_window_is_refused() -> None:
     assert "Defect 6" in str(exc.value) or "fitted" in str(exc.value)
     with pytest.raises(InputValidationError):
         c_of(np.array([60.0]), chemistry="NMC")
-    # Inside the window NMC is allowed, but it warns about Defect 10.
+    # Inside the window NMC is allowed, but it warns about the temperature correction.
     with pytest.warns(UserWarning, match="NMC"):
         assert float(c_of(np.array([25.0]), chemistry="NMC")[0]) > 0.0
 
@@ -280,26 +296,23 @@ def test_t1_17b_lfp_outside_the_fitted_window_warns() -> None:
 
 
 def test_t1_18_cycle_test_duration_removes_double_counted_calendar() -> None:
-    """T1.18: report Defect 11, opt-in.
+    """T1.18: the calendar ageing inside the rating test.
 
     A datasheet cycle life is measured on cells that also age by calendar while the test
-    runs. Attributing that to cycling makes c too large by B/(B - Q_cal(tau_test)). Opting
-    in must make c SMALLER. For a two-year continuous test at 25 degC the published
-    estimate is 18-23 %, so the uncorrected coefficient is ~1.21x the corrected one.
+    runs. Attributing that to cycling would make c too large by B/(B - Q_cal(tau_test)). For a
+    two-year continuous test at 25 degC the published estimate is 18-23 %, so the uncorrected
+    coefficient B / (N dod) is ~1.21x the corrected one. The test duration has no default.
     """
-    baseline = float(c_of(T_REF)[0])
-    corrected = float(c_of(T_REF, cycle_test_duration_years=2.0)[0])
-    assert corrected < baseline
-    assert baseline / corrected == pytest.approx(1.213, rel=0.02)
-    # Default is unchanged behaviour: no silent change for existing projects.
-    assert float(c_of(T_REF, cycle_test_duration_years=None)[0]) == pytest.approx(baseline, rel=1e-12)
+    uncorrected = B / (N_RATED * DOD_REF)
+    corrected = float(c_of(T_REF)[0])
+    assert uncorrected / corrected == pytest.approx(1.213, rel=0.02)
+    with pytest.raises(InputValidationError, match="cycle_test_duration_years"):
+        c_of(T_REF, cycle_test_duration_years=None)
     # A test whose own calendar ageing exhausts the budget leaves nothing to pin against.
     # A 5 % budget (end_of_life_soh 0.95) against a five-year rating test does it: calendar fade
     # alone is 5.4 % there.
-    with pytest.raises(InputValidationError, match="exceeds the usable SoH budget"):
-        cycle_life_scaling(
-            "LFP", N_RATED, usable_soh_budget=0.05, cycle_test_duration_years=5.0
-        )
+    with pytest.raises(InputValidationError, match="already reaches the usable SoH budget"):
+        cycle_life_scaling("LFP", N_RATED, usable_soh_budget=0.05, cycle_test_duration_years=5.0)
     with pytest.raises(InputValidationError):
         cycle_life_scaling("LFP", N_RATED, usable_soh_budget=B, cycle_test_duration_years=0.0)
 
@@ -336,26 +349,26 @@ def test_defaults_follow_the_datasheet_convention() -> None:
 
 
 def test_cycle_life_scaling_requires_a_valid_budget() -> None:
+    kw = {"cycle_test_duration_years": TAU, "calendar_mean_soc": SOC_MEAN}
     for bad in (0.0, -0.1, 1.5):
         with pytest.raises(InputValidationError):
-            cycle_life_scaling("LFP", N_RATED, usable_soh_budget=bad)
+            cycle_life_scaling("LFP", N_RATED, usable_soh_budget=bad, **kw)
     # No rating given -> the raw fitted shape, scaling 1.0.
-    assert cycle_life_scaling("LFP", None, usable_soh_budget=B) == pytest.approx(1.0)
+    assert cycle_life_scaling("LFP", None, usable_soh_budget=B, **kw) == pytest.approx(1.0)
     # Halving the rating doubles the magnitude.
-    full = cycle_life_scaling("LFP", N_RATED, usable_soh_budget=B)
-    half = cycle_life_scaling("LFP", N_RATED / 2.0, usable_soh_budget=B)
+    full = cycle_life_scaling("LFP", N_RATED, usable_soh_budget=B, **kw)
+    half = cycle_life_scaling("LFP", N_RATED / 2.0, usable_soh_budget=B, **kw)
     assert half == pytest.approx(2.0 * full, rel=1e-12)
-    assert full == pytest.approx(1.22865, rel=1e-4)
+    # corrected physics (air temperature), 1.58991 before the test-time correction; the
+    # tolerance is the cubic residual at 25 degC
+    assert full == pytest.approx(1.58991 * PIN, rel=5e-3)
 
 
-def test_calendar_rate_scale_is_linear_and_non_negative() -> None:
-    base = float(calendar_rate_per_year("LFP", SOC_MEAN, np.array([T_REF]), reference_years=7.0)[0])
-    scaled = float(
-        calendar_rate_per_year("LFP", SOC_MEAN, np.array([T_REF]), reference_years=7.0, scale=2.72)[0]
-    )
-    assert scaled == pytest.approx(2.72 * base, rel=1e-12)
+def test_calendar_scale_is_linear_and_non_negative() -> None:
+    base = _fade_over_life(SOC_MEAN, T_REF, 7)
+    assert _fade_over_life(SOC_MEAN, T_REF, 7, scale=2.72) == pytest.approx(2.72 * base, rel=1e-12)
     with pytest.raises(InputValidationError):
-        calendar_rate_per_year("LFP", SOC_MEAN, np.array([T_REF]), reference_years=7.0, scale=-1.0)
+        _fade_over_life(SOC_MEAN, T_REF, 7, scale=-1.0)
 
 
 def test_invalid_inputs_are_refused() -> None:
@@ -375,49 +388,81 @@ def test_invalid_inputs_are_refused() -> None:
 # Tier 2 - cross-implementation equivalence with the corrected physics
 # ===========================================================================
 
-# Report Appendix C, LFP, dod 0.8, B 0.2, SoC_mean 0.6, phi_cal 1.
+# Offline electro-thermal model, cycle law at the air temperature, LFP, dod 0.8, B 0.2, SoC_mean 0.6, phi_cal 1, before the test-time correction
+# (the cycle values are compared after multiplying by PIN, a pure level factor).
 _APPENDIX_C_T = np.array([10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0])
 _APPENDIX_C_C = np.array(
-    [2.37996e-5, 2.85421e-5, 3.43808e-5, 4.16667e-5, 5.09158e-5, 6.29195e-5, 7.89563e-5, 1.01235e-4, 1.33934e-4]
+    [
+        2.39504e-5,
+        2.87164e-5,
+        3.45224e-5,
+        4.16667e-5,
+        5.05708e-5,
+        6.18503e-5,
+        7.64411e-5,
+        9.58399e-5,
+        1.22599e-4,
+    ]
 )
 _APPENDIX_C_RCAL_L7 = np.array(
-    [4.91603e-3, 6.08909e-3, 7.48721e-3, 9.14275e-3, 1.10910e-2, 1.33704e-2, 1.60223e-2, 1.90913e-2, 2.26251e-2]
+    [
+        4.91603e-3,
+        6.08909e-3,
+        7.48721e-3,
+        9.14275e-3,
+        1.10910e-2,
+        1.33704e-2,
+        1.60223e-2,
+        1.90913e-2,
+        2.26251e-2,
+    ]
 )
 _APPENDIX_C_RCAL_L20 = np.array(
-    [2.84793e-3, 3.52751e-3, 4.33746e-3, 5.29654e-3, 6.42521e-3, 7.74568e-3, 9.28197e-3, 1.10599e-2, 1.31071e-2]
+    [
+        2.84793e-3,
+        3.52751e-3,
+        4.33746e-3,
+        5.29654e-3,
+        6.42521e-3,
+        7.74568e-3,
+        9.28197e-3,
+        1.10599e-2,
+        1.31071e-2,
+    ]
 )
 
 
 def test_t2_1_cycle_coefficient_matches_the_corrected_physics_in_window() -> None:
     """T2.1: within the fitted window, agreement with the corrected physics is <= 2 %.
 
-    The residual is the cubic temperature surrogate (report Defect 6). The lambda_cyc
-    re-pinning at (dod_ref, T_ref) absorbs Defects 1, 2 and 5 as a level shift, which is
-    why the shipped Psi shape needs no regeneration for LFP.
+    The residual is the cubic temperature surrogate of the depth bands. The lambda_cyc
+    re-pinning at (dod_ref, T_ref) absorbs any level shift, which is why the shipped Psi shape needs no regeneration for LFP.
     """
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         got = c_of(_APPENDIX_C_T[:-1])
-    deviation = np.abs(got / _APPENDIX_C_C[:-1] - 1.0)
-    assert deviation.max() < 0.02, f"worst deviation {100 * deviation.max():.2f} % at {_APPENDIX_C_T[int(deviation.argmax())]} degC"
+    deviation = np.abs(got / (PIN * _APPENDIX_C_C[:-1]) - 1.0)
+    assert deviation.max() < 0.02, (
+        f"worst deviation {100 * deviation.max():.2f} % at {_APPENDIX_C_T[int(deviation.argmax())]} degC"
+    )
 
 
 def test_t2_2_cycle_coefficient_at_fifty_degrees_is_the_known_surrogate_error() -> None:
-    """T2.2: -3.5 % at 50 degC, recorded rather than hidden. Above 50 degC, do not use."""
+    """T2.2: -2.2 % at 50 degC, recorded rather than hidden. Above 50 degC, do not use."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         got = float(c_of(50.0)[0])
-    assert got / _APPENDIX_C_C[-1] - 1.0 == pytest.approx(-0.0346, abs=0.01)
+    assert got / (PIN * _APPENDIX_C_C[-1]) - 1.0 == pytest.approx(-0.0225, abs=0.01)
 
 
-def test_t2_3_calendar_rate_matches_the_corrected_physics_exactly() -> None:
+def test_t2_3_calendar_fade_matches_the_corrected_physics_exactly() -> None:
     """T2.3: the calendar channel is not a surrogate, so it should agree to roundoff."""
-    for years, reference in ((7.0, _APPENDIX_C_RCAL_L7), (20.0, _APPENDIX_C_RCAL_L20)):
-        got = calendar_rate_per_year("LFP", SOC_MEAN, _APPENDIX_C_T, reference_years=years)
+    for years, reference in ((7, _APPENDIX_C_RCAL_L7), (20, _APPENDIX_C_RCAL_L20)):
+        got = np.array([_fade_over_life(SOC_MEAN, float(t), years) / years for t in _APPENDIX_C_T])
         assert np.abs(got / reference - 1.0).max() < 1e-4
 
 
-def test_t2_5_shipped_coefficient_file_is_pinned() -> None:
+def test_t1_24_t2_5_shipped_coefficient_file_is_pinned() -> None:
     """T2.5: regenerating the distilled Psi shape must be a deliberate act.
 
     This hash is shared with the reference engine. If it changes, Tier 2 tolerances and
@@ -431,7 +476,8 @@ def test_t2_5_shipped_coefficient_file_is_pinned() -> None:
         / "layer1_liion_coefficients.json"
     )
     digest = hashlib.md5(path.read_bytes()).hexdigest()
-    assert digest == "e2428b5f202273f046c1e0b675fcc13c"
+    # LFP bands distilled from the offline model at the air temperature
+    assert digest == "9f3715a278b5822d157e40458851762c"
 
 
 # ===========================================================================
@@ -472,45 +518,147 @@ def test_t3_4_calendar_rate_spans_the_literature_band() -> None:
     1.0 is the anchored (central) model; 2.72 recovers the unscaled Ali envelope. Both ends
     should be reported in any study that uses the module.
 
-    Note the horizon: because the law is sub-linear in time, the linear-equivalent rate depends
-    on the linearisation window, and the two literature figures above are quoted at L = 10.
-    The same pair at L = 7 is 0.91 / 2.49 %/yr and at L = 20 it is 0.53 / 1.44 %/yr. Any
+    Note the horizon: because the law is sub-linear in time, a mean %/yr rate depends on the
+    window it is averaged over, and the two literature figures above are quoted over 10 years.
+    The same pair over 7 years is 0.91 / 2.49 %/yr and over 20 years 0.53 / 1.44 %/yr. Any
     comparison of a %/yr calendar rate has to state its horizon.
     """
-    anchored = float(calendar_rate_per_year("LFP", SOC_MEAN, np.array([T_REF]), reference_years=10.0)[0])
-    unscaled = float(
-        calendar_rate_per_year("LFP", SOC_MEAN, np.array([T_REF]), reference_years=10.0, scale=2.72)[0]
-    )
+    anchored = _fade_over_life(SOC_MEAN, T_REF, 10) / 10.0
+    unscaled = _fade_over_life(SOC_MEAN, T_REF, 10, scale=2.72) / 10.0
     assert anchored == pytest.approx(0.0076, abs=1e-4)
     assert unscaled == pytest.approx(0.0207, abs=5e-4)
     assert unscaled / anchored == pytest.approx(2.72, rel=1e-9)
-    # The horizon dependence itself, so a future change to the linearisation is visible.
-    assert float(
-        calendar_rate_per_year("LFP", SOC_MEAN, np.array([T_REF]), reference_years=7.0)[0]
-    ) > anchored
-    assert float(
-        calendar_rate_per_year("LFP", SOC_MEAN, np.array([T_REF]), reference_years=20.0)[0]
-    ) < anchored
+    # The horizon dependence itself.
+    assert _fade_over_life(SOC_MEAN, T_REF, 7) / 7.0 > anchored
+    assert _fade_over_life(SOC_MEAN, T_REF, 20) / 20.0 < anchored
 
 
 def test_t3_7_throughput_to_end_of_life_is_flat_in_depth() -> None:
     """T3.7: equivalent full cycles to end of life, on the raw fitted shape.
 
-    5892 at full depth against 5925 at 40 % depth: flat to 0.6 %. This is the finding
+    7627 at full depth against 7670 at 40 % depth: flat to 0.6 %. This is the finding
     behind the throughput-limited assumption - total kWh sets the lifetime, the depth of
     the individual cycles does not.
     """
     fec_full = B / float(c_of(T_REF, dod=1.0, user_cycle_life=None)[0])
     fec_shallow = B / float(c_of(T_REF, dod=0.4, user_cycle_life=None)[0])
-    assert fec_full == pytest.approx(5892.0, rel=5e-3)
-    assert fec_shallow == pytest.approx(5925.0, rel=5e-3)
+    assert fec_full == pytest.approx(7627.0, rel=5e-3)
+    assert fec_shallow == pytest.approx(7670.0, rel=5e-3)
     assert abs(fec_shallow / fec_full - 1.0) < 0.006
 
 
 def test_t3_8_shallow_cycling_buys_cycles_not_kilowatt_hours() -> None:
-    """T3.8: 14812 cycles at 40 % depth against 5892 at full depth - 2.5x the cycles,
-    the same total throughput."""
+    """T3.8: 19174 cycles at 40 % depth against 7627 at full depth - 2.5x the cycles,
+    the same total throughput (raw shape at the air temperature)."""
     cycles_full = B / psi_of(1.0)
     cycles_shallow = B / psi_of(0.4)
-    assert cycles_shallow == pytest.approx(14812.0, rel=5e-3)
+    assert cycles_shallow == pytest.approx(19174.0, rel=5e-3)
     assert cycles_shallow / cycles_full == pytest.approx(2.51, rel=0.02)
+
+
+# ===========================================================================
+# The datasheet test also aged on the calendar (T1.19-T1.22)
+# ===========================================================================
+
+
+@pytest.mark.parametrize("tau", [1.5, 2.0, 3.0])
+@pytest.mark.parametrize("phi", [1.0, 1.75])
+def test_t1_19_rerun_datasheet_test_consumes_exactly_the_budget(tau: float, phi: float) -> None:
+    """T1.19: replaying the datasheet test closes the budget exactly.
+
+    N_rated cycles at (delta_ref, T_ref) consume N * delta_ref * c(T_ref) of capacity, and the
+    test's own calendar ageing consumes phi * lambda_cal * Q_raw(SoC_mean, T_ref, 365 tau). Once
+    the calendar share is removed from the cycle calibration, the two together must equal B --
+    neither more (double count) nor less.
+    """
+    summary = cycle_calibration_summary(
+        "LFP",
+        N_RATED,
+        usable_soh_budget=B,
+        reference_dod=DOD_REF,
+        reference_temperature_degc=T_REF,
+        cycle_test_duration_years=tau,
+        calendar_fade_scale=phi,
+        calendar_mean_soc=SOC_MEAN,
+    )
+    replayed = N_RATED * DOD_REF * summary["c_at_tref"] + summary["test_time_calendar_fade"]
+    assert abs(replayed - B) < 1e-9
+    # and the calendar share is the anchored law scaled by phi, not something else
+    expected_calendar = phi * float(
+        calendar_fade_fraction("LFP", SOC_MEAN, np.array([T_REF]), tau)[0]
+    )
+    assert summary["test_time_calendar_fade"] == pytest.approx(expected_calendar, rel=1e-12)
+
+
+def test_t1_20_test_time_calendar_alone_exhausting_the_budget_is_refused() -> None:
+    """T1.20: a test whose own calendar ageing reaches B leaves nothing to pin cycling to."""
+    with pytest.raises(InputValidationError) as exc:
+        cycle_life_scaling(
+            "LFP",
+            N_RATED,
+            usable_soh_budget=B,
+            cycle_test_duration_years=20.0,
+            calendar_fade_scale=2.72,
+            calendar_mean_soc=SOC_MEAN,
+        )
+    message = str(exc.value)
+    assert "tau=20" in message
+    assert "Q_cal(tau)" in message
+
+
+def test_t1_21_test_duration_is_a_pure_level_factor() -> None:
+    """T1.21: the test-time correction rescales c by (B - Q_test) / B and leaves its
+    temperature shape untouched, over the whole temperature grid."""
+    from microgridspy.data_pipeline.battery_degradation_coefficients import _psi_raw
+
+    grid = np.linspace(10.0, 50.0, 81)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        new = c_of(grid)
+    uncorrected = (
+        _psi_raw("LFP", DOD_REF, grid)
+        / DOD_REF
+        * (B / (N_RATED * float(_psi_raw("LFP", DOD_REF, np.array([T_REF]))[0])))
+    )
+    assert np.max(np.abs(new - PIN * uncorrected)) < 1e-12
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, 25.0, "two years"])
+def test_t1_22_test_duration_validation(bad) -> None:
+    """T1.22: a number in (0, 20]; anything else names the key path."""
+    from microgridspy.data_pipeline.battery_degradation_model import (
+        get_battery_degradation_settings,
+    )
+
+    formulation = {
+        "core_formulation": "multi_year",
+        "battery_model": {
+            "loss_model": "convex_loss_epigraph",
+            "degradation_model": {
+                "coefficients_enabled": True,
+                "end_of_life_soh": 0.8,
+                "cycle_lifetime_to_eol_cycles": 6000,
+                "cycle_test_duration_years": bad,
+            },
+        },
+    }
+    with pytest.raises(InputValidationError) as exc:
+        get_battery_degradation_settings(formulation, battery_loss_model="convex_loss_epigraph")
+    assert "battery_model.degradation_model.cycle_test_duration_years" in str(exc.value)
+
+
+def test_t1_22b_valid_test_durations_pass() -> None:
+    """Valid durations pass; null is accepted only while the semi-empirical mode is off."""
+    from microgridspy.data_pipeline.battery_degradation_model import (
+        get_battery_degradation_settings,
+    )
+
+    for good in (None, 0.5, 2.0, 20.0):
+        formulation = {
+            "core_formulation": "multi_year",
+            "battery_model": {"degradation_model": {"cycle_test_duration_years": good}},
+        }
+        out = get_battery_degradation_settings(
+            formulation, battery_loss_model="constant_efficiency"
+        )
+        assert out["cycle_test_duration_years"] == good

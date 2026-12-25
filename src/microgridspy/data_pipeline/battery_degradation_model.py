@@ -22,8 +22,9 @@ DEGRADATION_TECHNICAL_DEFAULTS: dict[str, float] = {
 # Reproduced in error messages: this is the module's most influential input and the one most
 # likely to be left at its default without thought.
 ENCLOSURE_RISE_GUIDANCE = (
-    "0 K actively cooled / air-conditioned; 5-10 K ventilated, shaded battery room; "
-    "15-20 K sealed metal container in full sun"
+    "the total difference between the air around the battery and the outdoor air: solar gains, "
+    "the battery's own heat, and how well the enclosure is ventilated or sealed; use a measured "
+    "or simulated value, otherwise keep 10 K and run 0-20 K as a sensitivity"
 )
 
 
@@ -56,6 +57,7 @@ def get_battery_degradation_settings(
     formulation: dict[str, Any] | None,
     *,
     battery_loss_model: str,
+    technical: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Resolve the battery degradation settings from the formulation. There are two modes.
@@ -67,11 +69,16 @@ def get_battery_degradation_settings(
     size without ageing. No extra parameters, no capacity state, no coefficients.
 
     **Semi-empirical degradation** -- ``coefficients_enabled`` true. A marginal cycle-fade cost
-    ``c(T)`` on DC discharge throughput plus an explicit calendar rate ``r_cal`` on nameplate,
-    both evaluated at cell temperature; the usable-energy state carries the two fades
+    ``c(T)`` booked half on DC charge and half on DC discharge throughput, plus an explicit
+    calendar fade on nameplate indexed by cohort age, both evaluated at the enclosure-air
+    temperature; the usable-energy state carries the two fades
     additively, a hard floor holds it above ``end_of_life_soh``, and the service life is
     derived from the physics unless the user asserts one. The flat linear rate is suppressed
     here, because calendar ageing is modelled explicitly.
+
+    ``technical`` is the raw ``battery.technical`` mapping of battery.yaml, the home of
+    ``end_of_life_soh`` and ``cycle_lifetime_to_eol_cycles``. Its values win; the same keys in
+    the formulation are read only when battery.yaml does not set them.
 
     This validates the mode flag, the formulation gate, the loss-model gate and the SoH span.
     Range checks for the battery.yaml technical inputs live in
@@ -86,6 +93,19 @@ def get_battery_degradation_settings(
     degradation_model = battery_model.get("degradation_model", {}) or {}
     if not isinstance(degradation_model, dict):
         degradation_model = {}
+
+    # Release 0.4.0 called the switch cycle_fade_enabled. Ignoring it would size the project
+    # without the ageing it asks for, so say what to change instead.
+    if "coefficients_enabled" not in degradation_model and _coerce_bool(
+        degradation_model.get("cycle_fade_enabled", False)
+    ):
+        raise InputValidationError(
+            "battery_model.degradation_model.cycle_fade_enabled is the switch of release 0.4.0 "
+            "and is no longer read. Set coefficients_enabled=true and cycle_test_duration_years "
+            "(2.0 is a reasonable LFP value) in its place to keep semi-empirical battery "
+            "degradation, or coefficients_enabled=false to run without it. The ageing model has "
+            "changed since 0.4.0, so results will differ."
+        )
 
     coefficients_enabled = _coerce_bool(
         degradation_model.get("coefficients_enabled", False), default=False
@@ -111,14 +131,16 @@ def get_battery_degradation_settings(
             "is no DC-side quantity for the cycle-fade coefficient to multiply."
         )
 
-    end_of_life_soh = _read_optional_float(
-        degradation_model.get("end_of_life_soh", None), "end_of_life_soh", None
-    )
-    cycle_lifetime_to_eol_cycles = _read_optional_float(
-        degradation_model.get("cycle_lifetime_to_eol_cycles", None),
-        "cycle_lifetime_to_eol_cycles",
-        None,
-    )
+    technical = technical if isinstance(technical, dict) else {}
+
+    def _battery_input(name: str) -> float | None:
+        value = _read_optional_float(technical.get(name, None), name, None)
+        if value is None:
+            value = _read_optional_float(degradation_model.get(name, None), name, None)
+        return value
+
+    end_of_life_soh = _battery_input("end_of_life_soh")
+    cycle_lifetime_to_eol_cycles = _battery_input("cycle_lifetime_to_eol_cycles")
     cycle_test_duration_years = _read_optional_float(
         degradation_model.get("cycle_test_duration_years", None),
         "cycle_test_duration_years",
@@ -132,14 +154,14 @@ def get_battery_degradation_settings(
             "1.0 would leave no usable budget to degrade."
         )
     if cycle_lifetime_to_eol_cycles is not None and cycle_lifetime_to_eol_cycles <= 0.0:
+        raise InputValidationError("battery.technical.cycle_lifetime_to_eol_cycles must be > 0.")
+    if cycle_test_duration_years is not None and not (
+        np.isfinite(cycle_test_duration_years) and 0.0 < cycle_test_duration_years <= 20.0
+    ):
         raise InputValidationError(
-            "battery_model.degradation_model.cycle_lifetime_to_eol_cycles must be > 0."
-        )
-    if cycle_test_duration_years is not None and cycle_test_duration_years <= 0.0:
-        raise InputValidationError(
-            "battery_model.degradation_model.cycle_test_duration_years must be > 0 when set. "
-            "Leave it unset (null) if the datasheet does not state how long the cycle-life test "
-            "ran; the cycle channel is then knowingly 18-23 % pessimistic."
+            "battery_model.degradation_model.cycle_test_duration_years must be a number of "
+            f"years in (0, 20]; got {cycle_test_duration_years:g}. It is how long the datasheet "
+            "cycle-life test ran; 2.0 is a reasonable LFP value (band 1.5-3.0)."
         )
 
     # The semi-empirical mode needs both ends of the SoH span and the rated cycle life: the
@@ -157,10 +179,20 @@ def get_battery_degradation_settings(
         if missing:
             raise InputValidationError(
                 "Semi-empirical battery degradation requires "
-                f"{' and '.join(missing)} to be set. The usable SoH budget calibrates the "
+                f"{' and '.join(missing)} to be set in battery.yaml under battery.technical. "
+                "The usable SoH budget calibrates the "
                 "cycle-fade magnitude against the datasheet cycle life, sets the end-of-life "
                 "floor and bounds the derived service life, so the model cannot be assembled "
                 "without them."
+            )
+        if cycle_test_duration_years is None:
+            raise InputValidationError(
+                "Semi-empirical battery degradation requires "
+                "battery_model.degradation_model.cycle_test_duration_years, the duration of the "
+                "datasheet cycle-life test in years, in (0, 20]. The cells age on the calendar "
+                "during that test, so that share of the usable SoH budget is removed before the "
+                "cycle-fade magnitude is fitted; otherwise the calendar channel would count it "
+                "twice. Datasheets rarely state it: 2.0 is a reasonable LFP value (band 1.5-3.0)."
             )
 
     return {
@@ -192,8 +224,9 @@ def validate_degradation_technical_inputs(
 
     ``enclosure_temperature_rise_c``
         Outdoor air to enclosure air. Temperature series are 2 m outdoor air, while cells sit
-        inside a box that runs hotter, and the distilled cycle law already contains cell
-        self-heating -- so the correct input is the air temperature around the pack. This is a
+        inside a box that runs hotter, and the cycle law is read at the air temperature around
+        the cells, like the climate chamber of its sources -- so the correct input is the air
+        temperature around the pack. This is a
         design assumption rather than a fitted value, and it is the single most influential
         input in the module: run it as a sensitivity.
 

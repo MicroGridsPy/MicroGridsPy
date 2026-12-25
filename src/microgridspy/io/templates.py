@@ -73,7 +73,7 @@ class TemplateSettings:
     # Battery calendar ageing: a single flat %/yr capacity fade (0 = no calendar ageing).
     battery_capacity_degradation_rate_per_year: float = 0.0
     # Battery electrochemistry, selecting the semi-empirical degradation
-    # curves (alpha/beta). One of {"LFP", "NMC"} -- Li-ion only. Only consumed when
+    # curves (cycle and calendar). One of {"LFP", "NMC"} -- Li-ion only. Only consumed when
     # endogenous battery degradation is active.
     battery_chemistry: str = "LFP"
     # Semi-empirical degradation inputs (see validate_degradation_technical_inputs).
@@ -504,9 +504,9 @@ def _write_inputs_readme(path: Path, settings: TemplateSettings, overwrite: bool
                 "- Hourly **ambient/environment temperature** template (8760 rows).\n",
                 "- Units: **degrees Celsius**. Default cells are 25 degC (edit to your site).\n",
                 "- Same two-row header as `load_demand.csv` (scenario, year).\n",
-                "- Required when battery degradation (cycle fade) is active: it drives the "
-                "semi-empirical alpha (calendar) and beta (cycle) degradation coefficients "
-                "together with `battery.technical.chemistry` and `depth_of_discharge`.\n",
+                "- Required by semi-empirical battery degradation: it drives the cycle and calendar "
+                "fade, together with `battery.technical.chemistry`.\n",
+                "- Use the same local time as `load_demand.csv` and `resource_availability.csv`.\n",
             ]
             if _battery_semiempirical_degradation_active(settings)
             else []
@@ -958,6 +958,7 @@ def _write_battery_yaml(path: Path, settings: TemplateSettings, overwrite: bool 
                         "battery_cycle_life_reference_temperature_c": "degC",
                         "battery_enclosure_temperature_rise_c": "K",
                         "battery_calendar_fade_scale": "-",
+                        "battery_cycle_test_duration_years": "years",
                     }
                     if _battery_semiempirical_degradation_active(settings)
                     else {}
@@ -998,7 +999,7 @@ def _write_battery_yaml(path: Path, settings: TemplateSettings, overwrite: bool 
                     "battery_charge_efficiency": "Battery one-way charging efficiency (AC-to-DC). Used directly in constant-efficiency mode; in curve mode it is the baseline for normalized-multiplier curves and is ignored when the curve gives absolute efficiencies.",
                     "battery_discharge_efficiency": "Battery one-way discharging efficiency (DC-to-AC). Used directly in constant-efficiency mode; in curve mode it is the baseline for normalized-multiplier curves and is ignored when the curve gives absolute efficiencies.",
                     "battery_initial_soc": "Initial state of charge as an absolute share of installed/effective battery capacity. In the current equations it is applied directly to capacity at the first modeled period and replacement resets; if positive battery capacity is installed, values below 1 - depth_of_discharge conflict with the enforced minimum SOC.",
-                    "battery_depth_of_discharge": "Usable fraction of nominal battery capacity. When cycle fade is enabled, the same value is also used as the reference DoD for deriving the internal cycle-fade coefficient from cycle life and end-of-life SoH.",
+                    "battery_depth_of_discharge": "Usable fraction of nominal battery capacity. In semi-empirical degradation mode it also sets the mean SoC of the calendar law (1 - dod/2); the cycle-fade calibration depth is cycle_life_reference_dod.",
                     "battery_inverter_nominal_power_kw": "Nominal inverter/converter power represented by one battery inverter unit. Installed battery inverter power equals inverter units multiplied by this value.",
                     "battery_max_discharge_c_rate": "Optional upper bound on explicit battery inverter discharge power relative to installed battery energy capacity. Use this as the primary discharge-side power-to-energy coupling input in the typical-year formulation.",
                     "battery_max_charge_c_rate": "Optional upper bound on explicit battery inverter charge power relative to installed battery energy capacity. Use this as the primary charge-side power-to-energy coupling input in the typical-year formulation.",
@@ -1052,18 +1053,30 @@ def _write_battery_yaml(path: Path, settings: TemplateSettings, overwrite: bool 
                             ),
                             "battery_enclosure_temperature_rise_c": (
                                 "Step from outdoor air to enclosure air. The temperature series is "
-                                "2 m outdoor air while cells sit in a hotter box, and the fitted "
-                                "cycle law already contains cell self-heating, so the model needs "
-                                "the air temperature around the pack. Guidance: 0 K actively "
-                                "cooled, 5-10 K ventilated and shaded, 15-20 K sealed in full sun. "
-                                "This is the most influential input in the degradation module and "
-                                "a design assumption rather than a measurement -- run it as a "
-                                "sensitivity."
+                                "2 m outdoor air while cells sit in a hotter box, and the cycle "
+                                "law is read at the air temperature around the cells, like the "
+                                "climate chamber of its sources, so the model needs the air "
+                                "temperature around the pack. It is the total difference between "
+                                "the two: solar gains, ventilation and the heat the battery "
+                                "releases into the enclosure are included. It is not tied to a "
+                                "type of building: use a measured or simulated value if you have "
+                                "one, otherwise keep 10 K and run 0-20 K as a sensitivity. It is "
+                                "the most influential input in the degradation module."
                             ),
                             "battery_calendar_fade_scale": (
                                 "Walks the 2.7x literature band on calendar-fade magnitude: 1.0 is "
                                 "the model anchored to a ten-year shelf-ageing measurement, 2.72 "
                                 "recovers the unscaled published fit. Report both ends."
+                            ),
+                            "battery_cycle_test_duration_years": (
+                                "Set in formulation.json -> battery_model.degradation_model."
+                                "cycle_test_duration_years, not here. Duration of the datasheet "
+                                "cycle-life test, years in (0, 20]. The cells age on the calendar "
+                                "during that test, so this share of the usable SoH budget is "
+                                "removed before the cycle-fade magnitude is fitted; otherwise it "
+                                "would be counted again by the calendar channel. Required; the "
+                                "project template writes 2.0. Rarely printed on a datasheet: 2.0 "
+                                "is a reasonable LFP value (band 1.5-3.0)."
                             ),
                         }
                         if _battery_semiempirical_degradation_active(settings)

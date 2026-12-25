@@ -1,6 +1,6 @@
-"""Phase B acceptance tests: degradation settings parsing, gates and validation.
+"""Degradation settings parsing, gates and validation.
 
-Covers BATTERY_DEGRADATION_PORT_PLAN.md Phase B and test T1.16. No solver, no loader --
+No solver, no loader --
 these are the guards that decide whether a project is allowed to assemble at all.
 """
 
@@ -69,7 +69,12 @@ def test_degradation_off_does_not_require_the_convex_loss_model() -> None:
 
 
 def _coefficients_form(**overrides):
-    keys = {"coefficients_enabled": True, "end_of_life_soh": 0.8, "cycle_lifetime_to_eol_cycles": 6000}
+    keys = {
+        "coefficients_enabled": True,
+        "end_of_life_soh": 0.8,
+        "cycle_lifetime_to_eol_cycles": 6000,
+        "cycle_test_duration_years": 2.0,
+    }
     keys.update(overrides)
     return formulation(**keys)
 
@@ -81,7 +86,7 @@ def test_coefficients_mode_resolves() -> None:
     assert out["initial_soh"] == pytest.approx(1.0)
     assert out["end_of_life_soh"] == pytest.approx(0.8)
     assert out["cycle_lifetime_to_eol_cycles"] == pytest.approx(6000.0)
-    assert out["cycle_test_duration_years"] is None
+    assert out["cycle_test_duration_years"] == pytest.approx(2.0)
 
 
 def test_t1_16_coefficients_mode_requires_the_convex_loss_model() -> None:
@@ -101,17 +106,20 @@ def test_coefficients_mode_is_refused_outside_the_multi_year_formulation() -> No
     assert "multi-year" in message and "typical_year" in message
 
 
-@pytest.mark.parametrize("missing", ["end_of_life_soh", "cycle_lifetime_to_eol_cycles"])
+@pytest.mark.parametrize(
+    "missing", ["end_of_life_soh", "cycle_lifetime_to_eol_cycles", "cycle_test_duration_years"]
+)
 def test_coefficients_mode_requires_the_soh_budget_and_the_rating(missing: str) -> None:
     """The budget B calibrates the cycle magnitude, sets the floor and bounds the derived
-    life, so the model cannot be assembled without both ends of the span."""
+    life, so the model cannot be assembled without both ends of the span; the datasheet test
+    duration removes the test-time calendar ageing from that calibration."""
     form = _coefficients_form(**{missing: None})
     with pytest.raises(InputValidationError) as exc:
         settings(form)
     assert missing in str(exc.value)
 
 
-def test_cycle_test_duration_must_be_positive_when_set() -> None:
+def test_cycle_test_duration_must_be_positive() -> None:
     with pytest.raises(InputValidationError) as exc:
         settings(_coefficients_form(cycle_test_duration_years=0.0))
     assert "cycle_test_duration_years" in str(exc.value)
@@ -260,9 +268,7 @@ def test_a_zero_exogenous_rate_is_not_reported_as_ignored() -> None:
 def test_exogenous_rate_survives_outside_coefficients_mode() -> None:
     """Cycle fade is a different channel (throughput-driven) and does not conflict."""
     rate = _rate(0.003)
-    out, ignored = suppress_exogenous_battery_capacity_degradation(
-        rate, coefficients_enabled=False
-    )
+    out, ignored = suppress_exogenous_battery_capacity_degradation(rate, coefficients_enabled=False)
     assert out is rate
     assert ignored is False
 
@@ -276,8 +282,6 @@ def test_absent_exogenous_rate_is_passed_through() -> None:
 
 def test_non_finite_entries_do_not_break_the_ignored_flag() -> None:
     rate = xr.DataArray(np.array([np.nan, 0.0, np.nan]), dims="inv_step")
-    out, ignored = suppress_exogenous_battery_capacity_degradation(
-        rate, coefficients_enabled=True
-    )
+    out, ignored = suppress_exogenous_battery_capacity_degradation(rate, coefficients_enabled=True)
     assert ignored is False
     assert out.shape == rate.shape

@@ -176,7 +176,6 @@ def initialize_objective(
     # has to be installed -- and nameplate is what the annuities below price. One channel, no
     # double count.
     bat_energy_annuity_cal = bat_annuity * bat_active  # (year, inv_step) calendar
-    bat_inv_annuity_y = (bat_inv_power_annuity * bat_active).sum("inv_step")  # (year,)
     ann_bat_y = (bat_energy_annuity_cal + bat_inv_power_annuity * bat_active).sum("inv_step")
     annuity_y = ann_res_y + ann_bat_y + ann_gen_y  # (year,)
 

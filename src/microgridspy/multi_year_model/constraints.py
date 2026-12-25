@@ -180,25 +180,31 @@ def initialize_constraints(
     # it scales the availability ceiling and needs no state, exactly like the renewable and
     # generator capacity-fade terms.
     degradation_state_enabled = bool(degradation_settings.get("coefficients_enabled", False))
-    # Coefficient fields attached by the loader in semi-empirical mode, both evaluated at
-    # CELL temperature (outdoor air + enclosure rise):
-    #   battery_cycle_fade_coefficient (period, year, scenario)  c(T), per kWh discharged
-    #   battery_calendar_rate_per_year (year)                    r_cal,y, per kWh nameplate
+    # Coefficient fields attached by the loader in semi-empirical mode, both evaluated at the
+    # enclosure-air temperature (outdoor air + enclosure rise). Both are exogenous, so every
+    # fade term below is a parameter times a decision variable and the model stays an LP:
+    #   battery_cycle_fade_coefficient (period, year, scenario)
+    #       c(T_t), fraction of nameplate per kWh DISCHARGED (D4 books 0.5 * c = beta on
+    #       charge plus discharge throughput).
+    #   battery_calendar_fade_fraction_by_age (year, inv_step)
+    #       r_cal(y, k), the annual calendar fade of cohort k at its age in year y, at the
+    #       Arrhenius-effective temperature of year y; 0 where no cohort is in service. The
+    #       age follows the same replacement mask as the commissioning resets in D6.
     cycle_fade_coeff_t = (
         data.get("battery_cycle_fade_coefficient") if isinstance(data, xr.Dataset) else None
     )
-    calendar_rate_year = (
-        data.get("battery_calendar_rate_per_year") if isinstance(data, xr.Dataset) else None
+    calendar_fade_by_age = (
+        data.get("battery_calendar_fade_fraction_by_age") if isinstance(data, xr.Dataset) else None
     )
     # The nameplate ceiling never carries a calendar term in semi-empirical mode: calendar
     # fade is an explicit state channel there (D5/D6 below), so scaling the ceiling as well
     # would remove the same capacity twice. The loader zeroes the exogenous rate for us.
     battery_capacity_degradation_rate = p.battery_capacity_degradation_rate_per_year
-    if degradation_state_enabled and (cycle_fade_coeff_t is None or calendar_rate_year is None):
+    if degradation_state_enabled and (cycle_fade_coeff_t is None or calendar_fade_by_age is None):
         raise InputValidationError(
             "Semi-empirical battery degradation is enabled but the coefficient fields "
-            "'battery_cycle_fade_coefficient' / 'battery_calendar_rate_per_year' are missing "
-            "from the dataset."
+            "'battery_cycle_fade_coefficient' / 'battery_calendar_fade_fraction_by_age' are "
+            "missing from the dataset."
         )
     if degradation_state_enabled and battery_loss_model != CONVEX_LOSS_EPIGRAPH:
         raise InputValidationError(
@@ -518,11 +524,18 @@ def initialize_constraints(
         )
 
         if degradation_state_enabled:
-            if bat_cycle_fade is None or bat_calendar_fade is None or bat_eff_cap is None:
+            if (
+                bat_cycle_fade is None
+                or bat_calendar_fade is None
+                or bat_eff_cap is None
+                or bat_ch_dc is None
+                or bat_dis_dc is None
+            ):
                 raise InputValidationError(
                     "Semi-empirical battery degradation is active, but the "
                     "battery_cycle_fade / battery_calendar_fade / "
-                    "battery_effective_energy_capacity variables are missing."
+                    "battery_effective_energy_capacity / battery_charge_dc / "
+                    "battery_discharge_dc variables are missing."
                 )
             soh_eol = _require_da("battery_end_of_life_soh", p.battery_end_of_life_soh)
             soh_eol_scalar = (
@@ -535,26 +548,40 @@ def initialize_constraints(
                 bat_eff_cap <= bat_cap_available,
                 name="battery_effective_energy_capacity_upper_available",
             )
-            # (D2) END-OF-LIFE FLOOR. This is what makes the rated lifetime binding rather
-            #      than advisory: the cohort must still be above SoH_eol in its last year, so
-            #      the nameplate has to be bought large enough to carry the load while aged.
-            #      Both sides scale with nameplate, so buying more battery does not relax it.
+            # (D2) END-OF-LIFE FLOOR, tested on the END-of-year state. This is what makes the
+            #      rated lifetime binding rather than advisory: the cohort must still be above
+            #      SoH_eol when it is retired, so the nameplate has to be bought large enough to
+            #      carry the load while aged.
+            #
+            #      E_y is the START-of-year state: (D6) carries E_{y-1} minus the fade of year
+            #      y-1. Testing the floor on E_y therefore never checks the fade of the year
+            #      itself, and a cohort retired after its last year ended one year's fade below
+            #      the threshold (SoH 0.778 instead of 0.80 on the Kalobeyei base case). The
+            #      floor is applied to E_y - F_cyc,y - F_cal,y instead, in every year including
+            #      the last one of the horizon: a truncated cohort must not cross the threshold
+            #      before the project ends either. Calendar fade and the floor both scale with
+            #      nameplate, so buying more battery cannot relax the calendar share of it.
             model.add_constraints(
-                bat_eff_cap >= soh_eol_scalar * bat_cap_available,
+                bat_eff_cap - bat_cycle_fade - bat_calendar_fade
+                >= soh_eol_scalar * bat_cap_available,
                 name="battery_effective_energy_capacity_end_of_life",
             )
-            # (D4) cycle fade: capacity lost to throughput. c(T_t) is a (period, year,
-            #      scenario) field broadcast over cohorts, and it multiplies DISCHARGE ONLY,
-            #      so each cycle is counted once. A coefficient defined on charge plus
-            #      discharge would be exactly half of this one; the two differ by a factor of
-            #      two and nothing but this comment distinguishes them.
+            # (D4) cycle fade: capacity lost to throughput, booked on CHARGE AND DISCHARGE so
+            #      each half of a cycle is read at the temperature of the hours it happens in.
+            #      c(T_t) is a (period, year, scenario) field broadcast over cohorts and stays
+            #      defined per kWh DISCHARGED; 0.5 * c = beta
+            #      is the coefficient per kWh of charge-plus-discharge throughput. Over a year
+            #      sum(P_ch_dc) ~ sum(P_dis_dc), because S[t+1] = S[t] + P_ch_dc - P_dis_dc, so at
+            #      constant temperature the total equals c * sum(P_dis_dc).
             model.add_constraints(
-                bat_cycle_fade == (cycle_fade_coeff_t * bat_dis_dc).sum("period"),
+                bat_cycle_fade
+                == (0.5 * cycle_fade_coeff_t * (bat_ch_dc + bat_dis_dc)).sum("period"),
                 name="battery_cycle_fade_definition",
             )
-            # (D5) calendar fade: capacity lost to time, a fraction of installed nameplate.
+            # (D5) calendar fade: capacity lost to time, a fraction of installed nameplate at
+            #      the cohort's age (r_cal(year, inv_step), exogenous).
             model.add_constraints(
-                bat_calendar_fade == calendar_rate_year * bat_cap_available,
+                bat_calendar_fade == calendar_fade_by_age * bat_cap_available,
                 name="battery_calendar_fade_definition",
             )
             # (D3) a fresh cohort starts at full health.

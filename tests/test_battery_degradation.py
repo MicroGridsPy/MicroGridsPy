@@ -1,8 +1,9 @@
 """Multi-year battery cycle-fade degradation tests.
 
-The endogenous cycle-fade layer uses the semi-empirical coefficient beta(T) as its
-single source: annual capacity fade = sum_t beta(T)_t * (charge_dc + discharge_dc),
-propagated through the yearly effective-capacity state with cohort resets.
+The endogenous cycle-fade layer uses the semi-empirical coefficient c(T), per kWh
+discharged, as its single source: annual capacity fade = sum_t 0.5 * c(T)_t * (charge_dc +
+discharge_dc), i.e. beta = c / 2 per kWh of throughput, propagated through the yearly
+effective-capacity state with cohort resets.
 """
 
 from __future__ import annotations
@@ -136,10 +137,14 @@ def _deg_data(
                 dims=("period", "year", "scenario"),
                 coords={"period": pers, "year": yrs, "scenario": scs},
             ),
-            # r_cal,y: fraction of nameplate lost per year. Zero by default so cycle fade
-            # can be isolated; the calendar tests override it.
-            "battery_calendar_rate_per_year": xr.DataArray(
-                np.full(ny, calendar_rate), dims=("year",), coords={"year": yrs}
+            # r_cal(y, k): fraction of nameplate lost per year by the cohort at its age.
+            # Flat and zero by default so cycle fade can be isolated; the calendar tests
+            # override it. The loader builds it from the age profile; the constraints only
+            # need the (year, inv_step) field.
+            "battery_calendar_fade_fraction_by_age": xr.DataArray(
+                np.full((ny, 1), calendar_rate),
+                dims=("year", "inv_step"),
+                coords={"year": yrs, "inv_step": inv},
             ),
             "battery_end_of_life_soh": scal(0.8),
             "battery_capacity_degradation_rate_per_year": scal(0.0),
@@ -226,12 +231,11 @@ def test_cycle_fade_diverges_across_scenarios() -> None:
     assert abs(v_high - v_low) > 1e-6  # genuinely different cycle fade per scenario
 
 
-def test_cycle_fade_counts_discharge_only() -> None:
-    """(D4) F_cyc = sum_t c(T_t) * DC discharge, discharge only.
+def test_cycle_fade_counts_charge_and_discharge() -> None:
+    """(D4) F_cyc = sum_t 0.5 * c(T_t) * (DC charge + DC discharge).
 
-    A coefficient applied to charge plus discharge would be exactly twice this -- the two
-    conventions differ by a factor of two and nothing but the constraint distinguishes them,
-    so the identity is worth pinning.
+    c is per kWh discharged and 0.5 * c = beta per kWh of throughput. Each half of a cycle is
+    read at the temperature of its own hours; the two halves are pinned here.
     """
     sets, data = _deg_data(["scenario_1"], {"scenario_1": 0.5})
     # Start empty, so the battery has to charge from the period-0 renewable before it can
@@ -249,10 +253,8 @@ def test_cycle_fade_counts_discharge_only() -> None:
     charge_term = float((coefficient * charge).sum())
 
     assert fade > 0.0  # the battery actually cycles
-    assert charge_term > 0.0  # ...and charges, so the two conventions are distinguishable
-    assert fade == pytest.approx(discharge_term, rel=1e-6)
-    # The charge-plus-discharge convention would be larger by exactly the charge term.
-    assert fade < discharge_term + charge_term
+    assert charge_term > 0.0  # ...and charges, so both halves are booked
+    assert fade == pytest.approx(0.5 * (discharge_term + charge_term), rel=1e-6)
 
 
 def test_calendar_fade_is_proportional_to_nameplate() -> None:
@@ -307,12 +309,17 @@ def test_end_of_life_floor_holds_and_forces_oversizing() -> None:
 
     for vd, sol in ((light_vd, light_sol), (heavy_vd, heavy_sol)):
         nameplate = float(vd["battery_units"].solution.sum())
-        state = sol["battery_effective_energy_capacity"].sum("inv_step")
-        assert float(state.min()) >= 0.8 * nameplate - 1e-6
+        end_of_year = (
+            sol["battery_effective_energy_capacity"]
+            - sol["battery_cycle_fade"]
+            - sol["battery_calendar_fade"]
+        ).sum("inv_step")
+        assert float(end_of_year.min()) >= 0.8 * nameplate - 1e-6
 
-    assert float(heavy_vd["battery_units"].solution.sum()) >= float(
-        light_vd["battery_units"].solution.sum()
-    ) - 1e-9
+    assert (
+        float(heavy_vd["battery_units"].solution.sum())
+        >= float(light_vd["battery_units"].solution.sum()) - 1e-9
+    )
 
 
 def test_soc_window_rides_on_the_degraded_state() -> None:
@@ -609,3 +616,78 @@ def test_physical_effective_capacity_handles_integer_year_coord() -> None:
     assert float(out.sel(year=2026).values.reshape(-1)[0]) == pytest.approx(1.0)
     # year 2 = prev(1.0) - cycle(0.1) = 0.9
     assert float(out.sel(year=2027).values.reshape(-1)[0]) == pytest.approx(0.9)
+
+
+# ---------------------------------------------------------------------------
+# End-of-life floor on the END-of-year state (T4.4, T4.12)
+# ---------------------------------------------------------------------------
+
+
+def _three_year_cohort(cycle_coefficient: float, calendar_rate: float):
+    """A 3-year horizon with a 3-year service life: one cohort, never replaced."""
+    years = ("2026", "2027", "2028")
+    sets, data = _deg_data(
+        ["s1"], {"s1": 0.5}, years=years, calendar_lifetime=3.0, calendar_rate=calendar_rate
+    )
+    data["battery_cycle_fade_coefficient"] = xr.full_like(
+        data["battery_cycle_fade_coefficient"], cycle_coefficient
+    )
+    data["battery_initial_soc"] = xr.DataArray(0.0)  # charge, then discharge, every year
+    return years, sets, data
+
+
+def test_t4_4_floor_holds_on_the_end_of_year_state_in_every_year() -> None:
+    """T4.4: E_y is the START-of-year state (D6 subtracts the previous year's fade), so the
+    floor must be tested on E_y - F_cyc,y - F_cal,y, including the last horizon year.
+
+    The parameters are chosen so that the old start-of-year rule binds with the battery
+    ending its life at SoH 0.700: with c = 0.08 and r_cal = 0.04 the start of year 3 sits
+    exactly on 0.800 and the year's own fade is never tested. Under the end-of-year rule that
+    configuration is not admissible, so the assertion is on the state, not on the cost.
+    """
+    years, sets, data = _three_year_cohort(cycle_coefficient=0.08, calendar_rate=0.04)
+    _, vd, sol = _solve_deg(sets, data)
+
+    nameplate = float(vd["battery_units"].solution.sum())
+    start = sol["battery_effective_energy_capacity"].sum("inv_step")
+    end = (
+        start
+        - sol["battery_cycle_fade"].sum("inv_step")
+        - sol["battery_calendar_fade"].sum("inv_step")
+    )
+    assert nameplate > 0.0
+    for year in years:
+        assert float(end.sel(year=year).max()) >= 0.8 * nameplate - 1e-6, year
+
+    # and it is the END-of-year floor that decides the design: active in the last year, while
+    # the start of that year sits strictly above the threshold
+    assert float(end.sel(year=years[-1]).max()) == pytest.approx(0.8 * nameplate, abs=1e-6)
+    assert float(start.sel(year=years[-1]).max()) > 0.8 * nameplate + 1e-3
+
+
+def test_t4_12_soh_end_of_cohort_under_constant_fade() -> None:
+    """T4.12: with calendar fade only (a constant fraction f of nameplate per year), the
+    end-of-cohort state of health is exactly 1 - L * f."""
+    from microgridspy.export.multi_year_results import (
+        build_battery_soh_by_year_table_multi_year,
+        soh_end_of_cohort,
+    )
+
+    fade = 0.05
+    years, sets, data = _three_year_cohort(cycle_coefficient=0.0, calendar_rate=fade)
+    _, vd, sol = _solve_deg(sets, data)
+
+    table = build_battery_soh_by_year_table_multi_year(sets=sets, data=data, vars=vd, solution=sol)
+    assert set(table.columns) >= {
+        "year",
+        "scenario",
+        "inv_step",
+        "soh_start_of_year",
+        "soh_end_of_year",
+    }
+    assert soh_end_of_cohort(table) == pytest.approx(1.0 - len(years) * fade, abs=1e-6)
+    # the start-of-year column keeps its old meaning: the last year starts at 1 - (L-1) f
+    last = table[table["year"].astype(str) == years[-1]]
+    assert float(last["soh_start_of_year"].max()) == pytest.approx(
+        1.0 - (len(years) - 1) * fade, abs=1e-6
+    )
