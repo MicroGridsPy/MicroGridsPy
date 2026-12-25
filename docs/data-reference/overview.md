@@ -36,7 +36,6 @@ hand · **no** = reference only.
     | `grid_export_price.csv` | CSV | conditional | `on_grid=true` and `allow_export=true` | yes | hourly export tariff → export revenue |
     | `grid_availability.csv` | CSV | derived | `on_grid=true` | no | hourly availability after outage simulation |
     | `battery_efficiency_curve.csv` | CSV | conditional | `loss_model = convex_loss_epigraph` | yes | advanced convex battery loss formulation |
-    | `ambient_temperature.csv` | CSV | conditional | `degradation_model.coefficients_enabled=true` | yes | hourly outdoor air temperature → the cycle $c(T)$ and calendar $r^{	ext{cal}}(T)$ coefficients |
     | `generator_efficiency_curve.csv` | CSV | conditional | `efficiency_model = efficiency_curve` | yes | partial-load generator efficiency curve |
     | `README_inputs.md` | Markdown | no | always | no | human-readable summary of generated inputs |
 
@@ -44,7 +43,7 @@ hand · **no** = reference only.
 
     In addition to the typical-year files (with an extra **year** axis), the multi-year
     formulation carries cohort/investment-step dimensions and, when degradation is enabled,
-    an outdoor-air temperature series driving the cycle $c(T)$ and calendar $r^{	ext{cal}}(T)$ coefficients.
+    an outdoor-air temperature series driving the cycle $c(T)$ and calendar $r^{\text{cal}}(T)$ coefficients.
 
     | File | Format | Required | Condition | Dimensional meaning |
     |---|---|---|---|---|
@@ -67,6 +66,13 @@ hand · **no** = reference only.
 
 Time-series CSVs use a small header block to label value axes, followed by 8760 hourly rows
 (one representative year). The `meta/hour` column must run from 0 to 8759.
+
+!!! warning "Use one local time for every hourly file"
+    Row *n* is taken as the same hour in all files, and nothing checks it. Weather services often
+    deliver UTC while demand is recorded in local time: shift the weather series to the site's
+    local time, moving the hours that fall off one end of the year to the other. A shift between
+    files moves the sun relative to the demand, which changes the battery size, and pairs the
+    battery's charging and discharging hours with the wrong temperatures.
 
 === "Typical-year"
 

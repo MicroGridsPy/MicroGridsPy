@@ -175,25 +175,40 @@ E_{y} \;=\; \underbrace{E_{y-1}}_{\text{usable energy}}
 \]
 
 \[
-F^{\text{cyc}}_{y} \;=\; \sum_{t} c(T_t)\, P^{\text{dis,dc}}_{t,y},
+F^{\text{cyc}}_{y} \;=\; \sum_{t} \tfrac{1}{2}\, c(T_t)\,
+\bigl(P^{\text{ch,dc}}_{t,y} + P^{\text{dis,dc}}_{t,y}\bigr),
 \qquad
-F^{\text{cal}}_{y} \;=\; r^{\text{cal}}_{y}\, E^{\text{nom}}_{y}
+F^{\text{cal}}_{y,k} \;=\; r^{\text{cal}}_{y,k}\, E^{\text{nom}}_{y,k}
 \]
 
-- $c(T)$ is the **marginal cycle-fade cost**: capacity lost per kWh of DC discharge. It multiplies
-  **discharge only**, so each cycle is counted once. (A coefficient defined on charge *plus*
-  discharge would be exactly half of this one — the two conventions differ by a factor of two.)
-- $r^{\text{cal}}_{y}$ is the **calendar rate**: capacity lost per year as a fraction of installed
-  nameplate, independent of how the battery is used.
+- $c(T)$ is the **marginal cycle-fade cost**, defined per kWh of DC **discharge**. It is booked
+  half on charge and half on discharge, so each half of a cycle is read at the temperature of the
+  hours it happens in: $\tfrac12 c = \beta$ is the coefficient per kWh of charge-plus-discharge
+  throughput. Over a year charge and discharge throughput are nearly equal
+  ($S_{t+1} = S_t + P^{\text{ch,dc}}_t - P^{\text{dis,dc}}_t$), so at constant temperature the
+  total equals $c$ times the discharge. Booking on discharge alone read all cycle fade at the
+  night-time temperature of the discharge hours and understated it by 14–18 % on the Kalobeyei
+  case.
+- $r^{\text{cal}}_{y,k}$ is the **calendar fade** of cohort $k$ in year $y$ at its age, as a
+  fraction of installed nameplate, independent of how the battery is used (see below).
 
 Both are pre-fitted, exogenous coefficients — the optimisation sees constants, so it stays linear —
-and both are evaluated at **cell** temperature, not outdoor air (see below).
+and both are evaluated at the enclosure-air temperature, not outdoor air (see below).
 
-**The end-of-life floor.** The state is held above the end-of-life threshold in every year:
+**The end-of-life floor.** $E_y$ is the usable energy at the **start** of year $y$; the year's
+fades are only subtracted when the next year begins. The floor is therefore tested on the
+**end-of-year** state, in every year including the last year of the horizon:
 
 \[
-E_{y} \;\ge\; \text{SoH}_{\text{eol}}\, E^{\text{nom}}_{y}
+E_{y} \;-\; F^{\text{cyc}}_{y} \;-\; F^{\text{cal}}_{y} \;\ge\; \text{SoH}_{\text{eol}}\, E^{\text{nom}}_{y}
 \]
+
+A cohort is retired at its end-of-year state in its last service year, so this is the state the
+end-of-life threshold refers to. An earlier version tested $E_y$ itself, which let a cohort finish
+its final year one year's fade (2.5–2.8 % of nameplate on the Kalobeyei case) below the
+threshold. The results report both states per cohort and year (`battery_soh_by_year.csv`) and the
+lowest end-of-year value as *Battery SoH end of cohort (min)*; the dispatch column `battery_soh`
+remains the start-of-year state.
 
 This is what makes a rated lifetime *binding* rather than advisory. Note that both sides scale with
 nameplate, so the floor cannot be relaxed by buying more battery; what it does instead is force
@@ -212,18 +227,41 @@ fade curve $\Psi(D,T)$, distilled from an offline electro-thermal model and ship
 slices, each a cubic in $T$. $\Psi$ is all but linear in depth — about 1.7 % from the shallowest
 to the deepest slice for LFP, and flat past $D = 0.5$ — which is why **total throughput sets the
 lifetime and the depth of individual cycles does not**, and why no per-depth state is carried.
-Temperature is where the signal is: $c$ moves by a factor of **4.3 over 10–45 °C**.
+Temperature is where the signal is: $c$ moves by a factor of **4.0 over 10–45 °C** for LFP.
 
 The magnitude is pinned to the user's datasheet, so that exactly `cycle_lifetime_to_eol_cycles`
 cycles at `cycle_life_reference_dod` and `cycle_life_reference_temperature_c` consume the usable
 SoH budget $B = 1 - \text{SoH}_{\text{eol}}$:
 
 \[
-c(\delta_{\text{ref}}, T_{\text{ref}}) \;=\; \frac{B}{N_{\text{rated}}\,\delta_{\text{ref}}}
+c(\delta_{\text{ref}}, T_{\text{ref}}) \;=\; \lambda_{\text{cyc}}\,
+\frac{\Psi_{\text{raw}}(\delta_{\text{ref}}, T_{\text{ref}})}{\delta_{\text{ref}}},
+\qquad
+\lambda_{\text{cyc}} \;=\; \frac{B \;-\; \varphi_{\text{cal}}\,
+Q_{\text{cal}}\!\left(\overline{\text{SoC}}, T_{\text{ref}}, \tau_{\text{test}}\right)}
+{N_{\text{rated}}\;\Psi_{\text{raw}}(\delta_{\text{ref}}, T_{\text{ref}})}
 \]
 
 Read the reference depth and temperature **off the same datasheet line as the cycle count**:
 calibrating at one depth and operating at another is a 23 % error in the fade budget.
+
+**The rating test ages on the calendar too.** A datasheet cycle count is measured over
+a test that lasts months to years, and the cells lose capacity to calendar ageing during it. If the
+whole budget $B$ is attributed to cycling, that calendar share is counted twice in a project run —
+once inside $c$, once in $F^{\text{cal}}$. `cycle_test_duration_years` ($\tau_{\text{test}}$)
+removes it: the calendar fade the test itself contained, $\varphi_{\text{cal}}\,Q_{\text{cal}}$ at
+the reference temperature over $\tau_{\text{test}}$ years, is subtracted from $B$ before the cycle
+magnitude is fitted. It is a **required** input of this mode: without it $c$ would absorb the
+whole budget and the calendar share would be counted twice.
+
+The value is rarely printed. The reference datasheet gives 6000 cycles at 0.8 depth and 25 °C but
+states neither the C-rate nor the test duration; $\tau_{\text{test}} = 2.0$ years is inferred from
+the shape of its 25 °C curve, with a plausible band of **1.5–3.0 years**. For LFP at
+$\varphi_{\text{cal}} = 1$ it removes $Q_{\text{cal}} \approx 0.035$ of nameplate from a budget of
+0.2, so $\lambda_{\text{cyc}}$ is 0.825 of its uncorrected value and $c(T_{\text{ref}})$ is
+$3.44\times10^{-5}$ per kWh discharged instead of $B/(N\delta) = 4.17\times10^{-5}$. A
+$\tau_{\text{test}}$ whose calendar fade alone reaches $B$ is refused. Each run records
+`cycle_test_duration_years`, `lambda_cyc`, `c_at_tref` and `test_time_calendar_fade`.
 
 **Calendar fade.** An empirical storage-ageing law — Arrhenius in temperature, exponential in mean
 state of charge, and $\tau^{0.48}$ in time (diffusion-limited SEI growth, so the *first* year is
@@ -233,10 +271,38 @@ built on tests of a few hundred days and over-predicts when extrapolated over de
 `calendar_fade_scale` then walks the honest literature band: **1.0 is the anchored model, 2.72
 recovers the unscaled published envelope** — a spread of 2.7×. Report both ends.
 
-Because the law is sub-linear in time but the model carries one rate per year, the rate is
-linearised to reproduce the correct *cumulative* loss at the battery's service life. A consequence
-worth knowing: a `%/yr` calendar rate is meaningless without stating its horizon. The same cell at
-25 °C implies 0.91 %/yr over a 7-year life and 0.53 %/yr over a 20-year one.
+The law is sub-linear in time, so the model carries it **by cohort age**: the fade of cohort $k$
+in year $y$ is the increment of the law over that year of the cohort's life,
+
+\[
+r^{\text{cal}}_{y,k} \;=\; \varphi_{\text{cal}}\,\lambda_{\text{cal}}
+\bigl[Q_{\text{cal}}(T^{\text{eff}}_y, t_{\text{eq}} + 1) - Q_{\text{cal}}(T^{\text{eff}}_y, t_{\text{eq}})\bigr],
+\]
+
+where the age is 0 in a commissioning or replacement year (taken from the same replacement
+schedule as the capacity-state resets) and the equivalent time $t_{\text{eq}}$ is the time at which
+the law at this year's temperature reaches the fade the cohort has already accumulated, so years
+at different temperatures chain correctly. At constant temperature the increments decrease with
+age and sum to $\varphi_{\text{cal}}\lambda_{\text{cal}} Q_{\text{cal}}(T, L)$ over a life of
+$L$ years. Inactive cohort-years get 0. A flat rate exact only at $L$ would put too little fade in
+the first years and too much in the last: 2.8 % of nameplate too little at the end of year 2 on
+the Kalobeyei case. The hourly dispatch table spreads each annual increment over the year's hours
+along the same law (front-loaded in a cohort's first year) rather than evenly; this is reporting
+only, since the optimisation carries one state per year. It also follows that a `%/yr` calendar rate is meaningless without its
+horizon: the same cell at 25 °C averages 0.91 %/yr over 7 years and 0.53 %/yr over 20.
+
+Each year is read at its **Arrhenius-effective temperature**,
+
+\[
+T^{\text{eff}}_y \;=\; \frac{a_4}{\ln\!\bigl(\overline{\exp(a_4 / T_t)}\bigr)},
+\]
+
+the mean running over the hours of the year and the scenarios (probability-weighted), with
+$a_4 < 0$ the Arrhenius coefficient of the fit. The rate is convex in $T$, so the arithmetic mean
+would understate it (Jensen); on the Kalobeyei enclosure series (+10 K) $T^{\text{eff}}$ is
+0.28 K above the mean, +1.0 % of calendar fade. The derived service life uses the same
+$T^{\text{eff}}$, over the whole horizon, so the life and the LP stay consistent. The
+test-time calendar term of the cycle calibration stays at the rating temperature.
 
 The mean state of charge the law needs is taken as $1 - \delta/2$, the time-average of a battery
 cycling over its usable window.
@@ -244,37 +310,38 @@ cycling over its usable window.
 ### Cell temperature, not ambient
 
 Temperature series describe **outdoor air**. Cells sit inside an enclosure that runs hotter, and
-the distilled cycle law already contains cell self-heating, so the correct input is the air
-temperature *around the pack*:
+the cycle law is read at the air temperature around the cells, like the climate chamber in which
+the law and the datasheet ratings were measured (self-heating is already inside them), so the
+correct input is the air temperature *around the pack*:
 
 \[
 T^{\text{cell}}_t \;=\; T^{\text{amb}}_t \;+\; \Delta T_{\text{encl}}
 \]
 
-| Situation | `enclosure_temperature_rise_c` |
-|---|---|
-| actively cooled / air-conditioned | 0 K |
-| ventilated, shaded battery room | 5–10 K |
-| sealed metal container in full sun | 15–20 K |
+`enclosure_temperature_rise_c` is the total difference between the air around the battery and the
+outdoor air. It includes solar gains, ventilation and the heat the battery releases into the
+enclosure. It is not tied to a type of building: use a measured or simulated value if you have
+one, otherwise keep 10 K and run 0–20 K as a sensitivity.
 
 !!! warning "This is the most influential input in the module"
     It is a design assumption, not a measurement. On an otherwise identical 25 °C site, moving
     from +0 K to +20 K cuts the derived service life from about 13 years to about 4. **Run it as
     a sensitivity and report the range**, rather than quoting a single lifetime.
 
-![Battery degradation coefficients: the marginal cycle-fade cost c(T) per kWh discharged and the linear-equivalent calendar rate r_cal(T) per year, both rising with cell temperature, for LFP and NMC](../assets/methodology/battery_degradation_coefficients.png)
+![Battery degradation coefficients: the marginal cycle-fade cost c(T) per kWh discharged against enclosure air temperature, for LFP and NMC, and the annual calendar fade of one LFP cohort by age at 25, 35 and 45 °C](../assets/methodology/battery_degradation_coefficients.png)
 
-*The two coefficients that cross into the optimisation, against cell temperature. **Left:** the
-marginal cycle-fade cost $c(T)$, pinned so that the datasheet cycle count is delivered exactly at
-the reference point (marked). **Right:** the linear-equivalent calendar rate $r^{\text{cal}}(T)$,
-shown for the anchored model and for the unscaled published envelope that `calendar_fade_scale`
-reaches. Shading marks the 10–45 °C window the cycle coefficients were fitted in.*
+*The two coefficient fields that cross into the optimisation. **Left:** the marginal cycle-fade
+cost $c(T)$ per kWh discharged, against enclosure-air temperature, pinned so that the datasheet
+cycle count is delivered exactly at the reference point (marked), net of the test-time calendar
+ageing. Shading marks the 10–45 °C window it was fitted in. **Right:** the annual calendar fade
+$r^{\text{cal}}$ of one LFP cohort by age, at three constant temperatures: highest in the
+commissioning year, falling as $t^{0.48}$ does.*
 
 ### Service life
 
-`calendar_lifetime_years` does three jobs at once: it sets the replacement interval, it is the
-amortisation period in the capital recovery factor, and it is the horizon the calendar rate is
-linearised over. Nothing inside the optimisation connects it to `end_of_life_soh`, so left to
+`calendar_lifetime_years` does two jobs at once: it sets the replacement interval, and with it
+the ages at which the calendar law restarts, and it is the amortisation period in the capital
+recovery factor. Nothing inside the optimisation connects it to `end_of_life_soh`, so left to
 itself it can contradict the physics — retiring cells at 94 % health with two thirds of their life
 unused, or asserting a life the cell cannot reach.
 
@@ -282,22 +349,41 @@ unused, or asserting a life the cell cannot reach.
 consume the usable budget:
 
 \[
-\varphi_{\text{cal}}\,Q_{\text{cal}}(\overline{T}^{\text{cell}}, L) \;+\; L\, f^{\text{cyc}} \;=\; B
+\varphi_{\text{cal}}\,Q_{\text{cal}}(T^{\text{eff}}, L) \;+\; L\, f^{\text{cyc}} \;=\; B
 \]
 
-solved by bisection and **rounded to the nearest whole year**, because the replacement schedule
+solved by bisection and **rounded to the nearest whole year, halves up** ($\lfloor L + 0.5
+\rfloor$, so 8.5 becomes 9 — not Python's round-half-to-even), because the replacement schedule
 steps in integers. The annual cycle fade $f^{\text{cyc}}$ is the one term that is really a dispatch
 outcome, so it has to be assumed; it is estimated from the load and irradiance profiles on the
 observation that an off-grid battery sized to carry the design night is discharged every night, so
 cycles per year ≈ (annual dark-hour load) / (design night) — in which **the absolute sizing
-cancels**, which is what makes it computable before the solve.
+cancels**, which is what makes it computable before the solve. The coefficient it is multiplied by
+follows the booking of the LP: $\bar c = \tfrac12 c_{\text{dark}} + \tfrac12 c_{\text{charge}}$,
+with $c_{\text{dark}}$ the mean of $c$ weighted by the load in hours without renewable supply
+(discharge) and $c_{\text{charge}}$ the mean weighted by the renewable availability profile (the
+hours PV charges). Both are recorded.
 
 Setting a number instead is legitimate when it represents a *policy*: a warranty term, an O&M
 contract, a financing tenor. It is then validated rather than derived.
 
+Because $f^{\text{cyc}}$ is estimated before the solve, the derived life is a priori. It can be
+re-derived from the cycle fade a solve actually realised, by repeating the solve with other fixed
+lives; the package does not automate this loop. The re-derivation only carries information while
+the end-of-life floor is **slack**:
+when it binds, the solve sizes nameplate and diesel so that the cumulative fade over $L$ years is
+exactly $B$, the realised cycle fade is $(B - \varphi_{\text{cal}} Q_{\text{cal}}(L))/L$, and re-deriving the life returns
+$L$ itself — every life is a fixed point. The procedure therefore starts one year below the a-priori
+life, steps down until the floor is slack, re-derives the life from that solve's cycling and
+solves there, stopping at the first life whose floor binds. On the Kalobeyei case the
+a-priori estimate is 7.7 years, rounded to 8, and the refinement settles on 7. The iteration lives
+outside the optimisation on purpose: the life sets the replacement ages and the amortisation, so
+making it a decision variable would put products of variables in the model.
+
 !!! tip "The consistency check worth running"
-    Look at state of health in the year **before** a replacement. At or just above
-    `end_of_life_soh` (0.80–0.85) the interval matches the physics. Far above it — 0.94, say —
+    Look at the **end-of-year** state of health in a cohort's last service year (*Battery SoH end
+    of cohort* in the results). At or just above `end_of_life_soh` (0.80–0.85) the interval
+    matches the physics. Far above it — 0.94, say —
     the interval is too short and healthy cells are being scrapped.
 
 ### Guards
@@ -308,12 +394,15 @@ Degenerate inputs are refused where they arise rather than producing a plausible
   commissioning year, so health resets annually, fade never accumulates, and the degradation model
   **silently switches itself off** — while the capital amortises over a single year. The run would
   look optimal and be meaningless.
-- **End-of-life floor infeasibility.** Because calendar fade and the floor both scale with
-  nameplate, the model becomes infeasible once calendar fade alone would consume the budget over
-  the replacement interval. The guard catches that at input time and names the longest interval
-  that still works.
-- **Warning band.** Above 70 % of the budget consumed by calendar fade the run stays feasible but
-  sizing becomes hypersensitive to the enclosure and calendar assumptions, so it warns.
+- **End-of-life floor infeasibility.** Over a cohort of $L$ years the floor needs
+  $E^{\text{nom}}\,(B - \sum_{a<L} r^{\text{cal}}_a) \ge$ cumulative cycle fade. Calendar fade and
+  the floor both scale with nameplate, so the model is infeasible as soon as a cohort's calendar
+  fade over its life reaches $B$. The guard tests the largest such sum over the cohorts, divided by
+  $B$, at input time and names the longest admissible interval, $\lceil L^{*} \rceil - 1$ with
+  $L^{*}$ the calendar-only root of the life equation. A derived life never reaches the bound;
+  this validates a hand-set one.
+- **Warning band.** Above a calendar fraction of 0.70 the run stays feasible but sizing becomes
+  hypersensitive to the enclosure and calendar assumptions, so it warns.
   `calendar_fade_budget_fraction` is recorded on **every** run, so a large sweep can be sorted on
   it.
 - **Fitted temperature window.** The coefficients were fitted over 10–45 °C. Outside 10–50 °C the
@@ -336,7 +425,7 @@ with.
   (implied activation energy about 70 kJ/mol against a published ~50), and a cubic surrogate that
   misfits the steep NMC law by up to 14 % inside its own fitted window. **Read NMC as the
   pessimistic end of the band**; the model warns when it is selected.
-- **Throughput-limited cycling.** Fade depends on total kWh discharged, not on the depth of
+- **Throughput-limited cycling.** Fade depends on total kWh charged and discharged, not on the depth of
   individual cycles. Defensible for LFP given the fitted law; weaker for NMC. Note this
   contradicts a literature in which cycle life falls sharply with depth — though much of that
   literature counts cycles rather than throughput.
@@ -371,7 +460,9 @@ Mode 1 needs one input, which every technology already has:
 Mode 2 is selected with `battery_model.degradation_model.coefficients_enabled` and requires the
 **multi-year** formulation and the **convex-loss** efficiency model — throughput is defined on the
 internal DC-side powers, so a constant round-trip efficiency leaves nothing for $c(T)$ to
-multiply. It takes seven inputs, four of which have usable defaults:
+multiply. It takes eight inputs, four of which have usable defaults
+(`cycle_test_duration_years` sits in `formulation.json` under `battery_model.degradation_model`
+and is deliberately kept out of the GUI setup form; the others sit in `battery.yaml`):
 
 | Input | Default | Notes |
 |---|---|---|
@@ -382,16 +473,22 @@ multiply. It takes seven inputs, four of which have usable defaults:
 | `cycle_life_reference_temperature_c` | 25 | and the temperature |
 | `enclosure_temperature_rise_c` | 10 | outdoor air → enclosure air |
 | `calendar_fade_scale` | 1.0 | 1.0 anchored · 2.72 unscaled envelope |
+| `cycle_test_duration_years` | — (templates: 2.0) | duration of the datasheet cycle test, years in (0, 20]; required |
 
 It also needs `inputs/ambient_temperature.csv` — the key per-project degradation input, since both
-channels are evaluated against it. `capacity_degradation_rate_per_year` is **ignored** in this
+channels are evaluated against it. It must be in the
+[same local time](../data-reference/overview.md#time-series-file-contract) as the demand and
+resource series: $c(T_t)$ is read in the hours the battery charges and discharges. `capacity_degradation_rate_per_year` is **ignored** in this
 mode (and says so), because calendar ageing is modelled explicitly and applying a flat rate as
 well would remove the same capacity twice.
 
 Every run records its resolved assumptions under
 `settings.battery_model.degradation_model` — the derived and used service life, the assumed cycles
-per year, the mean cell temperature, the calendar budget fraction — so a result can be audited
-without re-deriving it.
+per year, the two a-priori cycle coefficients $c_{\text{dark}}$ and $c_{\text{charge}}$, the mean
+and the Arrhenius-effective cell temperature, the calendar budget fraction, $\tau_{\text{test}}$,
+$\lambda_{\text{cyc}}$, $c(T_{\text{ref}})$ and the test-time calendar fade — so a result can be
+audited without re-deriving it. The Results page shows the main ones under *Battery degradation
+traceability*.
 
 !!! info "Not currently modelled"
     **Endogenous replacement timing.** Optimal size and replacement date are coupled: a larger
@@ -406,8 +503,8 @@ without re-deriving it.
 
 Cycle-fade shape $\Psi(D,T)$ is distilled from an offline electro-thermal + semi-empirical ageing
 model, which computes the depth curve directly; the distilled coefficient file ships with the
-package and carries its own provenance block. That model is archived separately; see the project's
-data archive for the DOI. <!-- TODO: insert Zenodo DOI once published. -->
+package and carries its own provenance block. The scripts of that model are archived separately,
+with the Kalobeyei battery-degradation study. <!-- Add the archive DOI once it is reserved. -->
 
 The calendar-fade shape follows M. U. Ali et al., *Assessment of the calendar aging of lithium-ion
 batteries for a long-term space mission*, **Frontiers in Energy Research** 11:1108269 (2023),

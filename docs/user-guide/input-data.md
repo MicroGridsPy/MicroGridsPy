@@ -34,7 +34,8 @@ each file is mandatory — is in the [Data Reference](../data-reference/overview
   (typical-year vs. multi-year), the number of scenarios, grid flags, and global constraints
   (minimum renewable penetration, maximum lost-load share, land availability, carbon cost).
 - **Time series** (CSV) — hourly demand, renewable availability, and optional grid tariffs
-  and availability. One representative year of 8760 hourly rows.
+  and availability. One representative year of 8760 hourly rows, all in the **same local time**
+  ([why and how](../data-reference/overview.md#time-series-file-contract)).
 - **Technology characterization** (YAML) — techno-economic parameters for renewables,
   battery, generators, fuel, and grid.
 - **Optional curves** (CSV) — battery loss and generator part-load efficiency curves that
@@ -49,8 +50,44 @@ each file is mandatory — is in the [Data Reference](../data-reference/overview
   and `end_of_life_soh`, plus four with defaults: `cycle_life_reference_dod` (0.8),
   `cycle_life_reference_temperature_c` (25), `enclosure_temperature_rise_c` (10) and
   `calendar_fade_scale` (1.0). Leave `calendar_lifetime_years` as `null` to have the service life
-  derived from the physics. See
+  derived from the physics. `formulation.json → battery_model.degradation_model` needs
+  `cycle_test_duration_years` (required; the templates write 2.0), the duration of the datasheet
+  cycle test, which removes the calendar ageing the test itself contained from the cycle
+  calibration. See
   [Battery degradation](../methodology/battery.md#battery-degradation).
+
+## Upgrading from 0.4.0
+
+**Every multi-year project**: the exported NPC and LCOE are higher, because earlier exports left
+out the fixed O&M of PV, battery and generator. The optimal design does not change
+unless battery ageing is on.
+
+**Multi-year projects with battery ageing on**: the ageing model is new, so sizing, cost and state
+of health all change. Edit the inputs before solving:
+
+1. In `formulation.json`, replace the contents of `battery_model.degradation_model`. The old
+   switch `cycle_fade_enabled` is no longer read: a project that still sets it to `true` is
+   refused with a message naming the new keys.
+
+    ```json
+    "degradation_model": {
+      "coefficients_enabled": true,
+      "cycle_test_duration_years": 2.0
+    }
+    ```
+
+    `cycle_test_duration_years` is the new required field. `end_of_life_soh` and
+    `cycle_lifetime_to_eol_cycles` stay in `battery.yaml`.
+
+2. In `battery.yaml → technical`, set `enclosure_temperature_rise_c`. If it is missing, 10 K is
+   added to the outdoor temperature. `chemistry` must be `LFP` or `NMC`; `initial_soh` is no
+   longer read.
+3. In `battery.yaml → investment`, set `calendar_lifetime_years` to `null` to have the service life
+   derived, or keep a whole number of years. In every multi-year project a hand-set battery life
+   that is not a whole number of at least 1 is now refused.
+
+**Typical-year projects with cycle fade on** are now refused: set the switch to `false`, or move to
+the multi-year formulation.
 
 ## Inspecting inputs before solving
 

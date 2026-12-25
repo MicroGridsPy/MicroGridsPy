@@ -129,11 +129,12 @@ can shift the last digits of a degenerate LP, so expect agreement to a few decim
 rather than bit-for-bit equality.
 
 !!! note "Solving scenario 3"
-    The semi-empirical degradation model discretises the battery into state-of-charge bands,
-    which makes scenario 3 roughly four times larger than the others (3.2 M rows against
-    0.9 M) and much slower to solve. The published run used Gurobi with `Crossover=0`:
-    barrier converges in about four minutes, whereas the crossover to a vertex solution ran
-    for over an hour without changing the objective.
+    The published run used the ageing model of release 0.4.0, which split the battery into
+    state-of-charge bands. The current model has no bands and gives different results. Before
+    solving the archived project with a later version, follow
+    [Upgrading from 0.4.0](../user-guide/input-data.md#upgrading-from-040).
+
+    Hourly multi-year cases with ageing solve fastest with Gurobi and `Crossover=0`:
 
     ```python
     mgp.solve("Kalobeyei_3", solver="gurobi", solver_params={"Method": 2, "Crossover": 0})

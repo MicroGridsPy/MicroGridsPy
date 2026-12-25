@@ -81,13 +81,19 @@ reference system for all subsequent scenarios.
 
 ## Scenario 3 — Modelling battery ageing instead of assuming it
 
+!!! warning "These results come from the ageing model of release 0.4.0"
+    That model priced cycle fade by state-of-charge band and had a much lower calendar fade. The
+    [current model](../methodology/battery.md#battery-degradation) follows total throughput,
+    carries calendar fade by battery age and enforces an end-of-life floor, so solving this
+    scenario today gives different numbers. The method of comparison still holds.
+
 Scenarios 1 and 2 both describe battery ageing with a single number: capacity fades by a
 fixed **0.5 % per year**, no matter how the battery is actually used. That is the common
 simplification, and it is convenient — but a battery that sits idle and a battery that is
 deeply cycled every day do not age at the same rate.
 
 This scenario keeps the lithium-ion system unchanged and replaces that assumption with
-MicroGridsPy's **semi-empirical degradation model**, which splits ageing into two physical
+the **semi-empirical degradation model of release 0.4.0**, which splits ageing into two physical
 mechanisms:
 
 - **calendar fade** — time-based, driven by temperature;

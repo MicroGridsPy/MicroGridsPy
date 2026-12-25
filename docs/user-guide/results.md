@@ -34,6 +34,22 @@ Typical-year results expose, among others:
 
 The multi-year results object provides analogous tables resolved over the planning horizon.
 
+### Battery ageing (multi-year)
+
+With [semi-empirical degradation](../methodology/battery.md#mode-2-semi-empirical-degradation) on,
+the exported files also carry the state of health and the two capacity losses:
+
+| File | Column | Content |
+|---|---|---|
+| `battery_soh_by_year.csv` | `nominal_kwh` | installed capacity of the cohort, per year, scenario and investment step |
+| | `soh_start_of_year` | state of health (share of nominal) when the year begins; 1.0 in a commissioning or replacement year |
+| | `soh_end_of_year` | the same after the year's losses; this is the value held at or above `end_of_life_soh` |
+| `dispatch_timeseries.csv` | `battery_cycle_fade`, `battery_calendar_fade` | capacity lost in the hour to cycling and to time, kWh; they sum to the annual losses |
+| | `battery_soh` | start-of-year state of health, constant within a year |
+
+`reporting_summary.csv` gives the lowest end-of-year value as *Battery SoH end of cohort (min)*.
+In the other modes `battery_soh_by_year.csv` has no rows and the summary row is absent.
+
 ## Interpreting outputs
 
 Results span several levels — installed capacity, investment cost, operating cost, total or

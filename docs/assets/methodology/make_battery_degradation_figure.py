@@ -21,7 +21,7 @@ import numpy as np  # noqa: E402
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "src"))
 
 from microgridspy.data_pipeline.battery_degradation_coefficients import (  # noqa: E402
-    calendar_rate_per_year,
+    calendar_fade_by_age,
     cycle_fade_coefficient,
 )
 
@@ -33,7 +33,9 @@ N_RATED = 6000.0
 REF_DOD = 0.8
 REF_T = 25.0
 SOC_MEAN = 1.0 - DOD / 2.0
-LIFE_YEARS = 10.0
+TEST_YEARS = 2.0
+LIFE_YEARS = 10
+CALENDAR_TEMPERATURES = (25.0, 35.0, 45.0)
 FITTED_WINDOW = (10.0, 45.0)
 
 INK = "#1f2933"
@@ -59,27 +61,30 @@ def main() -> None:
                 usable_soh_budget=BUDGET,
                 reference_dod=REF_DOD,
                 reference_temperature_degc=REF_T,
+                cycle_test_duration_years=TEST_YEARS,
+                calendar_mean_soc=SOC_MEAN,
             )["c"]
 
-    anchored = calendar_rate_per_year(
-        "LFP", SOC_MEAN, temperature, reference_years=LIFE_YEARS, scale=1.0
-    )
-    unscaled = calendar_rate_per_year(
-        "LFP", SOC_MEAN, temperature, reference_years=LIFE_YEARS, scale=2.72
-    )
+    ages = np.arange(LIFE_YEARS, dtype=float)
+    by_age = {
+        t: calendar_fade_by_age("LFP", SOC_MEAN, np.full(LIFE_YEARS, t), ages)
+        for t in CALENDAR_TEMPERATURES
+    }
 
     fig, (left, right) = plt.subplots(1, 2, figsize=(11.0, 4.2))
 
     for axis in (left, right):
-        axis.axvspan(*FITTED_WINDOW, color=BAND_COLOR, zorder=0)
         axis.grid(True, color=GRID, linewidth=0.7, zorder=1)
         axis.set_axisbelow(True)
-        axis.set_xlabel("Cell temperature  [°C]")
-        axis.set_xlim(temperature[0], temperature[-1])
         for spine in ("top", "right"):
             axis.spines[spine].set_visible(False)
+    left.axvspan(*FITTED_WINDOW, color=BAND_COLOR, zorder=0)
+    left.set_xlabel("Enclosure air temperature  [°C]")
+    left.set_xlim(temperature[0], temperature[-1])
 
-    left.plot(temperature, 1e6 * cycle["LFP"], color=LFP_COLOR, linewidth=2.0, label="LFP", zorder=3)
+    left.plot(
+        temperature, 1e6 * cycle["LFP"], color=LFP_COLOR, linewidth=2.0, label="LFP", zorder=3
+    )
     left.plot(
         temperature,
         1e6 * cycle["NMC"],
@@ -89,10 +94,11 @@ def main() -> None:
         label="NMC (uncalibrated — pessimistic)",
         zorder=3,
     )
-    anchor = 1e6 * BUDGET / (N_RATED * REF_DOD)
+    anchor = float(1e6 * cycle["LFP"][np.argmin(np.abs(temperature - REF_T))])
     left.plot([REF_T], [anchor], "o", color=INK, markersize=6, zorder=4)
     left.annotate(
-        f"datasheet anchor\n{N_RATED:.0f} cycles @ {REF_DOD:.0%} DoD, {REF_T:.0f} °C",
+        f"datasheet anchor\n{N_RATED:.0f} cycles @ {REF_DOD:.0%} DoD, {REF_T:.0f} °C,\n"
+        f"net of {TEST_YEARS:g} y of test-time calendar",
         xy=(REF_T, anchor),
         xytext=(REF_T + 1.5, anchor * 2.1),
         fontsize=8,
@@ -104,37 +110,34 @@ def main() -> None:
     left.set_title("Cycle fade — per kWh discharged", fontsize=10, color=INK)
     left.legend(frameon=False, fontsize=8, loc="upper left")
 
-    right.plot(
-        temperature,
-        100.0 * anchored,
-        color=LFP_COLOR,
-        linewidth=2.0,
-        label="anchored  (calendar_fade_scale = 1.0)",
-        zorder=3,
-    )
-    right.plot(
-        temperature,
-        100.0 * unscaled,
-        color=LFP_COLOR,
-        linewidth=1.4,
-        linestyle=":",
-        label="unscaled envelope  (2.72)",
-        zorder=3,
-    )
-    right.fill_between(
-        temperature, 100.0 * anchored, 100.0 * unscaled, color=LFP_COLOR, alpha=0.10, zorder=2
-    )
-    right.set_ylabel("$r^{\\mathrm{cal}}(T)$   [% of nameplate per year]")
+    for t, style in zip(CALENDAR_TEMPERATURES, ("-", "--", ":")):
+        right.plot(
+            ages,
+            100.0 * by_age[t],
+            color=LFP_COLOR,
+            linewidth=2.0,
+            linestyle=style,
+            marker="o",
+            markersize=3.5,
+            label=f"{t:.0f} °C  (sum over {LIFE_YEARS} y: {100.0 * by_age[t].sum():.1f} %)",
+            zorder=3,
+        )
+    right.set_xlabel("Cohort age  [years since commissioning]")
+    right.set_xticks(ages)
+    right.set_ylabel("$r^{\\mathrm{cal}}$   [% of nameplate per year]")
     right.set_title(
-        f"Calendar fade — per year, linearised over {LIFE_YEARS:.0f} y", fontsize=10, color=INK
+        "Calendar fade — per year, by cohort age (calendar_fade_scale = 1.0)",
+        fontsize=10,
+        color=INK,
     )
-    right.legend(frameon=False, fontsize=8, loc="upper left")
+    right.legend(frameon=False, fontsize=8, loc="upper right")
 
     fig.text(
         0.5,
         0.005,
         "Shaded band: the 10–45 °C window the cycle coefficients were fitted in. "
-        "LFP, 80 % depth of discharge, mean SoC 0.6.",
+        "LFP, 80 % depth of discharge, mean SoC 0.6. The LP books 0.5 c on charge and 0.5 c on "
+        "discharge.",
         ha="center",
         fontsize=8,
         color="#5a6672",
