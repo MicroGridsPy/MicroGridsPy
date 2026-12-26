@@ -230,7 +230,10 @@ def test_missing_cycle_test_duration_is_refused() -> None:
 
 
 def _demo_with_degradation(tmp_path, monkeypatch) -> str:
-    """The bundled demo_multi_year project with semi-empirical degradation switched on."""
+    """The bundled demo_multi_year project with semi-empirical degradation switched on.
+
+    Cut to one year: HiGHS, the only solver on CI, needs hours for the ten-year model.
+    """
     import microgridspy as mgp
 
     mgp.set_workspace(tmp_path)
@@ -238,6 +241,7 @@ def _demo_with_degradation(tmp_path, monkeypatch) -> str:
     inputs = tmp_path / "projects" / name / "inputs"
 
     formulation = json.loads((inputs / "formulation.json").read_text(encoding="utf-8"))
+    formulation["time_horizon_years"] = 1
     formulation["battery_model"] = {
         "loss_model": "convex_loss_epigraph",
         "degradation_model": {
@@ -248,6 +252,13 @@ def _demo_with_degradation(tmp_path, monkeypatch) -> str:
         },
     }
     (inputs / "formulation.json").write_text(json.dumps(formulation, indent=2), encoding="utf-8")
+
+    generator = yaml.safe_load((inputs / "generator.yaml").read_text(encoding="utf-8"))
+    for block in generator["fuel"]["cost"]["by_scenario"].values():
+        block["by_year_cost_per_unit_fuel"] = block["by_year_cost_per_unit_fuel"][:1]
+    (inputs / "generator.yaml").write_text(
+        yaml.safe_dump(generator, sort_keys=False), encoding="utf-8"
+    )
 
     battery = yaml.safe_load((inputs / "battery.yaml").read_text(encoding="utf-8"))
     battery["battery"]["technical"].update(
