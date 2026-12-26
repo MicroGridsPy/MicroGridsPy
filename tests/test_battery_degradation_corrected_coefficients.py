@@ -475,7 +475,9 @@ def test_t1_24_t2_5_shipped_coefficient_file_is_pinned() -> None:
         / "data_pipeline"
         / "layer1_liion_coefficients.json"
     )
-    digest = hashlib.md5(path.read_bytes()).hexdigest()
+    # hashed with CRLF line endings, so that Windows and Linux checkouts agree
+    content = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    digest = hashlib.md5(content).hexdigest()
     # LFP bands distilled from the offline model at the air temperature
     assert digest == "9f3715a278b5822d157e40458851762c"
 
